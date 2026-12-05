@@ -189,9 +189,11 @@ function syncKind() {
 // Подробности хоста от push-агента: ОС, тома, службы, юниты. Все строки от агента — через esc().
 function hostDetails(m) {
   const x = m.result?.metrics;
-  if (m.kind !== 'push' || !x) return '';
+  if (m.kind !== 'push') return '';
   const row = (label, value) => `<div class="settings-row"><span>${label}</span><strong>${value}</strong></div>`;
-  let html = '';
+  // ID нужен установщику агента; это не секрет (без ключа подпись не подделать)
+  let html = row('ID для установщика', `<code class="mono">${esc(m.id)}</code>`);
+  if (!x) return html;
   if (x.os || x.hostname) html += row('Хост', esc([x.hostname, x.os].filter(Boolean).join(' · ')));
   if (x.load) html += row('Load 1/5/15', esc(x.load.join(' / ')));
   if (x.uptime_seconds !== null && x.uptime_seconds !== undefined) html += row('Аптайм', `${Math.floor(x.uptime_seconds / 86400)} дн. ${Math.floor(x.uptime_seconds % 86400 / 3600)} ч`);

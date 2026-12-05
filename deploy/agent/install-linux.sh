@@ -4,6 +4,7 @@
 #   curl -fsSL --proto '=https' https://<домен>/install/linux.sh -o install.sh
 #   less install.sh                                   # прочитайте перед запуском
 #   sudo bash install.sh --url https://<домен> --id <MONITOR_ID> [--services nginx,ssh] [--interval 30]
+#   sudo bash install.sh                              # без аргументов: адрес, ID и ключ спросит сам
 #
 # Ключ спрашивается интерактивно (не попадает в историю shell и в `ps`),
 # либо читается из stdin: sudo bash install.sh ... < push.key
@@ -30,6 +31,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $(id -u) == 0 ]] || { echo 'Запустите через sudo.' >&2; exit 1; }
+# Недостающие параметры спрашиваем интерактивно: не нужно вручную подставлять плейсхолдеры в команду
+if [[ -t 0 ]]; then
+  [[ -n "$url" ]] || read -rp 'Адрес панели (https://...): ' url
+  [[ -n "$id" ]] || read -rp 'ID проверки (из окна «Подключите хост» в панели): ' id
+fi
+url=${url%/}
 [[ -d /run/systemd/system ]] || { echo 'Нужен Linux с systemd.' >&2; exit 1; }
 # Строгая проверка всех значений: они попадут в EnvironmentFile и unit-файл
 [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || { echo '--url: https://домен без пути и слеша в конце.' >&2; exit 1; }
@@ -73,10 +80,10 @@ if [[ -z "$node_bin" ]]; then
 fi
 
 # --- Код агента ---
-if [[ -n "$agent_file" ]]; then cp "$agent_file" "$root/agent.mjs.new"
-else fetch "$url/agent.mjs" "$root/agent.mjs.new"; fi
-"$node_bin" --check "$root/agent.mjs.new"
-install -m 644 -o root -g root "$root/agent.mjs.new" "$root/agent.mjs" && rm -f "$root/agent.mjs.new"
+if [[ -n "$agent_file" ]]; then cp "$agent_file" "$root/agent.new.mjs"
+else fetch "$url/agent.mjs" "$root/agent.new.mjs"; fi
+"$node_bin" --check "$root/agent.new.mjs"
+install -m 644 -o root -g root "$root/agent.new.mjs" "$root/agent.mjs" && rm -f "$root/agent.new.mjs"
 
 # --- Конфигурация и ключ ---
 printf '%s' "$key" > "$conf/push.key"; chmod 600 "$conf/push.key"; unset key
@@ -125,7 +132,9 @@ LockPersonality=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources
+# Запрещённый вызов возвращает EPERM, а не убивает процесс: Node при старте поднимает RLIMIT_NOFILE (setrlimit),
+# и жёсткий запрет @resources ронял бы агента по SIGSYS в бесконечный рестарт
+SystemCallErrorNumber=EPERM
 MemoryMax=160M
 TasksMax=64
 UMask=0077
