@@ -23,6 +23,8 @@ dir=/opt/stackwatch
 cd "$dir"
 
 echo '== 1/4 Перезапуск StackWatch без Caddy, только на 127.0.0.1:4310'
+# Убираем контейнер Caddy от прошлой попытки (он не смог занять 80/443)
+docker compose --env-file .env.production -f compose.production.yaml rm -sf gateway >/dev/null 2>&1 || true
 docker compose --env-file .env.production -f compose.production.yaml -f compose.nginx.yaml up -d --remove-orphans
 for _ in $(seq 1 30); do curl -fsS -o /dev/null -H "Host: $domain" http://127.0.0.1:4310/ && break; sleep 2; done
 curl -fsS -o /dev/null -H "Host: $domain" http://127.0.0.1:4310/ || { echo 'Приложение не отвечает на 127.0.0.1:4310' >&2; exit 1; }
