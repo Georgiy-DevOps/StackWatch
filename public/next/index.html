@@ -157,19 +157,6 @@
     </form>
   </dialog>
 
-  <!-- Статус-страница: allowlist сервисов с публичными именами. Внутренние имена и адреса наружу не уходят. -->
-  <dialog id="status-cfg" class="wide-dialog" aria-labelledby="status-cfg-title">
-    <form class="form" id="status-form">
-      <div class="dialog-head"><h2 id="status-cfg-title">Статус-страница</h2><button type="button" class="x" data-close="status-cfg" aria-label="Закрыть">×</button></div>
-      <p class="hint">Наружу видно только публичное название, статус, аптайм и, если включить, онлайн игроков. Имя хоста, адрес, ошибки и метрики не публикуются. Отдельный домен: STATUS_HOST.</p>
-      <label class="inline"><input type="checkbox" name="enabled"> Страница включена</label>
-      <label>Заголовок<input name="title" maxlength="60" placeholder="Статус серверов"></label>
-      <label>Объявление (необязательно)<input name="announcement" maxlength="280" placeholder="Сегодня в 03:00 МСК — обновление карты"></label>
-      <table class="sp-table"><thead><tr><th>На витрине</th><th>Хост (видите только вы)</th><th>Публичное название</th><th>Группа</th><th>Онлайн</th></tr></thead><tbody id="status-rows"></tbody></table>
-      <div class="form-actions"><button type="button" class="btn" data-close="status-cfg">Отмена</button><button class="btn primary" type="submit">Сохранить</button></div>
-    </form>
-  </dialog>
-
   <dialog id="confirm" aria-labelledby="confirm-title">
     <div class="form">
       <h2 id="confirm-title">Подтвердите</h2>
@@ -187,6 +174,19 @@
       <div class="charts" id="detail-charts"></div>
       <div class="detail-cols"><section><h3>Хост</h3><ul class="kv" id="detail-meta"></ul></section><section><h3>Последние проверки</h3><ol class="checks" id="detail-checks"></ol></section></div>
     </div>
+  </dialog>
+
+  <!-- Статус-страница: allowlist сервисов с публичными именами. Внутренние имена и адреса наружу не уходят. -->
+  <dialog id="status-cfg" class="wide-dialog" aria-labelledby="status-cfg-title">
+    <form class="form" id="status-form">
+      <div class="dialog-head"><h2 id="status-cfg-title">Статус-страница</h2><button type="button" class="x" data-close="status-cfg" aria-label="Закрыть">×</button></div>
+      <p class="hint">Наружу видно только публичное название, статус, аптайм и, если включить, онлайн игроков. Имя хоста, адрес, ошибки и метрики не публикуются. Отдельный домен: STATUS_HOST.</p>
+      <label class="inline"><input type="checkbox" name="enabled"> Страница включена</label>
+      <label>Заголовок<input name="title" maxlength="60" placeholder="Статус серверов"></label>
+      <label>Объявление (необязательно)<input name="announcement" maxlength="280" placeholder="Сегодня в 03:00 МСК — обновление карты"></label>
+      <table class="sp-table"><thead><tr><th>На витрине</th><th>Хост (видите только вы)</th><th>Публичное название</th><th>Группа</th><th>Онлайн</th></tr></thead><tbody id="status-rows"></tbody></table>
+      <div class="form-actions"><button type="button" class="btn" data-close="status-cfg">Отмена</button><button class="btn primary" type="submit">Сохранить</button></div>
+    </form>
   </dialog>
 
   <dialog id="maint" aria-labelledby="maint-title">

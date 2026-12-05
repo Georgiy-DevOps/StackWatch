@@ -409,6 +409,9 @@ $('#gate-form').addEventListener('submit', async e => {
 // Токен не остаётся в DOM после закрытия окна
 $('#gate').addEventListener('close', () => { $('#gate-token').value = ''; $('#gate-new').hidden = true; });
 
+// Ключ не должен висеть в DOM после закрытия окна любым способом (Esc тоже).
+$('#key').addEventListener('close', () => { $('#key-value').value = ''; });
+
 // ── Статус-страница ──────────────────────────────────
 // Строки таблицы строятся из snapshot; публичное название по умолчанию пустое — внутреннее имя не подставляем.
 async function statusSummary() {
@@ -446,9 +449,6 @@ $('#status-form').addEventListener('submit', async e => {
     $('#status-cfg').close(); toast('Статус-страница сохранена'); statusSummary();
   } catch (err) { toast(err.message, true); }
 });
-
-// Ключ не должен висеть в DOM после закрытия окна любым способом (Esc тоже).
-$('#key').addEventListener('close', () => { $('#key-value').value = ''; });
 
 // ── Выбор карточки (как выделение юнита) ────────────
 function select(id) {
