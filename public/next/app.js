@@ -43,6 +43,7 @@ function osOf(m) {
   const p = String(m.result?.metrics?.platform ?? '').toLowerCase();
   if (p === 'win32') return 'windows';
   if (p === 'linux') return 'linux';
+  if (m.kind === 'game') return 'game';
   return /win/i.test(m.name) ? 'windows' : ['agent', 'push'].includes(m.kind) ? 'linux' : 'net';
 }
 
@@ -124,7 +125,7 @@ function unit(m) {
   const subtitle = m.kind === 'push' ? [mt.hostname, mt.os].filter(Boolean).join(' · ') || m.target || 'push-агент' : m.target;
   const card = h('article', { class: `unit ${m.status}${m.id === selected ? ' selected' : ''}${m.enabled === false ? ' off' : ''}`, tabindex: '0', 'data-id': m.id, 'aria-label': `${clip(m.name, 60)}, ${LABEL[m.status] ?? ''}` },
     h('header', { class: 'unit-head' },
-      h('span', { class: `os ${os}`, title: { windows: 'Windows', linux: 'Linux', net: 'Сетевая проверка' }[os] }, { windows: 'WIN', linux: 'LNX', net: 'NET' }[os]),
+      h('span', { class: `os ${os}`, title: { windows: 'Windows', linux: 'Linux', net: 'Сетевая проверка', game: 'Игровой сервер (A2S)' }[os] }, { windows: 'WIN', linux: 'LNX', net: 'NET', game: 'GAME' }[os]),
       h('div', { class: 'unit-id' }, h('strong', {}, clip(m.name, 40)), h('small', { title: clip(subtitle, 200) }, clip(subtitle, 52))),
       h('span', { class: `state ${m.status}` }, LABEL[m.status] ?? clip(m.status, 16))));
 
@@ -139,6 +140,9 @@ function unit(m) {
       h('div', { class: 'vitals' }, third,
         vital('Аптайм 24ч', m.uptime != null ? `${Number(m.uptime).toFixed(2)}%` : '—'),
         vital('Загрузка', Number.isInteger(uptime) ? ago(uptime * 1000) : '—'))));
+  } else if (m.kind === 'game') {
+    const g = mt.game ?? {};
+    card.append(h('div', { class: 'vitals row' }, vital('Онлайн', Number.isInteger(g.players) ? `${g.players}/${g.max_players}` : '—'), vital('Пинг', m.result?.latency != null && m.status !== 'down' ? `${Math.round(m.result.latency)} мс` : '—'), vital('Карта', clip(g.map || '—', 14))));
   } else {
     card.append(h('div', { class: 'vitals row' }, third,
       vital('Аптайм 24ч', m.uptime != null ? `${Number(m.uptime).toFixed(2)}%` : '—'),
@@ -241,7 +245,7 @@ function minimap() {
   if (!cols.length) return [h('p', { class: 'muted' }, 'Пока пусто.')];
   return cols.map(([env, list]) => h('div', { class: 'map-col' }, h('span', { class: 'map-env' }, env.toUpperCase()),
     h('div', { class: 'map-cells' }, list.slice().sort((a, b) => rank(a) - rank(b)).map(m =>
-      h('button', { type: 'button', class: `cell ${m.status}${m.id === selected ? ' selected' : ''}`, 'data-map': m.id, title: `${clip(m.name, 40)} · ${LABEL[m.status] ?? m.status}`, 'aria-label': `${clip(m.name, 40)}, ${LABEL[m.status] ?? ''}` }, { windows: 'W', linux: 'L', net: 'N' }[osOf(m)])))));
+      h('button', { type: 'button', class: `cell ${m.status}${m.id === selected ? ' selected' : ''}`, 'data-map': m.id, title: `${clip(m.name, 40)} · ${LABEL[m.status] ?? m.status}`, 'aria-label': `${clip(m.name, 40)}, ${LABEL[m.status] ?? ''}` }, { windows: 'W', linux: 'L', net: 'N', game: 'G' }[osOf(m)])))));
 }
 
 // Таймлайн инцидентов за 24 ч: полоса на хост, отрезки = инциденты. «Реплей боя»: что упало первым.
@@ -263,12 +267,18 @@ function timeline() {
     })))), axis];
 }
 
+// Игровые серверы: проверки типа game (A2S_INFO). Онлайн, карта, пинг; клик — окно хоста.
 function games() {
-  const g = state.games;
-  if (!g) return [h('li', { class: 'muted' }, 'Появится с gamedev-пробами: A2S/RCON, онлайн, tickrate, пинг по регионам.')];
-  return g.map(x => h('li', { class: x.state },
-    h('div', {}, h('strong', {}, clip(x.name, 30)), h('small', {}, clip(x.map, 30))),
-    h('span', { class: 'players' }, `${x.players}/${x.max}`), h('span', { class: 'tick' }, `${x.tick} tick`)));
+  const list = state.monitors.filter(m => m.kind === 'game');
+  if (!list.length) return [h('li', { class: 'muted' }, 'Добавьте игровой сервер: «+ Хост» → «Игровой (A2S)». Работает с Source/Steam-серверами (CS2, Rust, ARK, Valheim и др.) по query-порту.')];
+  return list.slice().sort((a, b) => rank(a) - rank(b)).map(m => {
+    const g = m.result?.metrics?.game ?? {}, st = m.status === 'down' ? 'crit' : BAD.has(m.status) ? 'warn' : 'ok';
+    const fill = h('i'); fill.style.setProperty('--v', `${g.max_players > 0 ? Math.min(100, 100 * g.players / g.max_players) : 0}%`);
+    return h('li', { class: st, 'data-game': m.id, tabindex: '0' },
+      h('div', {}, h('strong', {}, clip(m.name, 30)), h('small', {}, m.status === 'down' ? clip(m.result?.detail ?? 'нет ответа', 40) : [clip(g.map, 24), g.game ? clip(g.game, 24) : ''].filter(Boolean).join(' · '))),
+      h('span', { class: 'players' }, Number.isInteger(g.players) ? `${g.players}/${g.max_players}${g.bots ? ` +${g.bots}б` : ''}` : '—', h('span', { class: 'slots' }, fill)),
+      h('span', { class: 'tick' }, m.result?.latency != null && m.status !== 'down' ? `${Math.round(m.result.latency)} мс` : '—'));
+  });
 }
 
 // ── Действия ─────────────────────────────────────────
@@ -308,11 +318,13 @@ $('#feed').addEventListener('click', e => {
 function syncKind() {
   const kind = $$('#add-form [name=kind]').find(r => r.checked)?.value ?? 'push';
   const t = $('#add-form').elements.target;
-  $('#f-port').hidden = kind !== 'tcp'; $('#f-token').hidden = kind !== 'agent';
+  $('#f-port').hidden = !['tcp', 'game'].includes(kind); $('#f-token').hidden = kind !== 'agent';
+  if (kind === 'game' && !editingId && $('#add-form').elements.port.value === '22') $('#add-form').elements.port.value = '27015';
+  if (kind === 'tcp' && !editingId && $('#add-form').elements.port.value === '27015') $('#add-form').elements.port.value = '22';
   $('#f-status').hidden = kind !== 'http'; $('#f-latency').hidden = kind === 'push';
   t.required = kind !== 'push';
-  $('#target-label').textContent = { push: 'Описание (необязательно)', http: 'URL', tcp: 'IP или домен', agent: 'Адрес агента /health' }[kind];
-  t.placeholder = { push: 'Windows 11 · билд-машина', http: 'https://example.com/health', tcp: 'db.example.com', agent: 'https://server.example.com/health' }[kind];
+  $('#target-label').textContent = { push: 'Описание (необязательно)', http: 'URL', tcp: 'IP или домен', agent: 'Адрес агента /health', game: 'IP или домен игрового сервера' }[kind];
+  t.placeholder = { push: 'Windows 11 · билд-машина', http: 'https://example.com/health', tcp: 'db.example.com', agent: 'https://server.example.com/health', game: 'eu1.example.net (порт — query port, обычно 27015)' }[kind];
 }
 $('#add-form').addEventListener('change', e => { if (e.target.name === 'kind') syncKind(); });
 let editingId = null;
@@ -336,7 +348,7 @@ $('#add-form').addEventListener('submit', async e => {
   const payload = { name: f.get('name'), environment: f.get('environment'), target: f.get('target'), interval_seconds: num('interval_seconds'), failure_threshold: num('failure_threshold'),
     cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes') };
   if (!editingId) payload.kind = kind;
-  if (kind === 'tcp') payload.port = num('port');
+  if (kind === 'tcp' || kind === 'game') payload.port = num('port');
   if (kind === 'agent' && f.get('agent_token')) payload.agent_token = f.get('agent_token');
   try {
     if (editingId) {
@@ -409,7 +421,7 @@ async function openDetail(id, range = detailRange) {
   catch (e) { if (e instanceof AuthError) return showLogin(); return toast(e.message, true); }
   if (seq !== detailSeq) return;
   const mm = detail.monitor ?? m, mt = mm.result?.metrics ?? {};
-  $('#detail-kind').textContent = `${{ push: 'PUSH-АГЕНТ', agent: 'PULL-АГЕНТ', http: 'HTTP', tcp: 'TCP' }[mm.kind] ?? 'ПРОВЕРКА'} · ${String(mm.environment ?? '').toUpperCase()}`;
+  $('#detail-kind').textContent = `${{ push: 'PUSH-АГЕНТ', agent: 'PULL-АГЕНТ', http: 'HTTP', tcp: 'TCP', game: 'ИГРОВОЙ · A2S' }[mm.kind] ?? 'ПРОВЕРКА'} · ${String(mm.environment ?? '').toUpperCase()}`;
   $('#detail-title').textContent = clip(mm.name, 80);
   $('#detail-sub').textContent = `${LABEL[mm.status] ?? mm.status} · ${clip(mm.result?.detail ?? '', 120)}`;
   $$('#detail .ranges button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.range === range)));
@@ -431,6 +443,7 @@ async function openDetail(id, range = detailRange) {
     ['Загрузка', Number.isInteger(mt.uptime_seconds) ? ago(mt.uptime_seconds * 1000) : null], ['Последний пакет', mm.kind === 'push' ? (mm.last_push ? `${ago(Date.now() - mm.last_push)} назад` : 'ещё нет') : null],
     ['Интервал', `${Number(mm.interval_seconds) || '—'} с · тревога после ${Number(mm.failure_threshold) || '—'} ошибок`], ['Пороги', `CPU ${mm.cpu_warn}% · RAM ${mm.ram_warn}% · диск ${mm.disk_warn}%`],
     ['Техработы', maintText(mm.maintenance)],
+    ...(mt.game ? [['Сервер', clip(mt.game.name, 80)], ['Игра', clip(mt.game.game, 64)], ['Карта', clip(mt.game.map, 64)], ['Игроки', `${mt.game.players}/${mt.game.max_players}${mt.game.bots ? ` (ботов ${mt.game.bots})` : ''}`], ['Пароль / VAC', `${mt.game.password ? 'да' : 'нет'} / ${mt.game.vac ? 'да' : 'нет'}`], ['Адрес', `${clip(mm.target, 60)}:${Number(mm.port)}`]] : []),
     ...(Array.isArray(mt.disks) ? mt.disks.slice(0, 32).map(d => [`Том ${clip(d.mount, 40)}`, `${pct(d.used) ?? '—'}%${typeof d.total_gb === 'number' ? ` из ${Math.round(d.total_gb)} ГБ` : ''}`]) : []),
     ...(Array.isArray(mt.services) ? mt.services.slice(0, 64).map(sv => [`Служба ${clip(sv.name, 40)}`, clip(sv.status ?? sv.state, 20)]) : [])
   ].filter(([, v]) => v !== null && v !== undefined && v !== '');
@@ -540,6 +553,7 @@ $('#sound').textContent = sound ? 'Звук: вкл' : 'Звук: выкл'; $('
 // После перезагрузки браузер не даёт звук без жеста: «разогреваем» AudioContext первым кликом по странице
 if (sound) document.addEventListener('pointerdown', e => { if (!e.target.closest('#sound') && sound) setSound(true, false); }, { once: true });
 
+$('#games').addEventListener('click', e => { const li = e.target.closest('[data-game]'); if (li) { select(li.dataset.game); openDetail(li.dataset.game); } });
 $('#minimap').addEventListener('click', e => { const c = e.target.closest('[data-map]'); if (c) { select(c.dataset.map); openDetail(c.dataset.map); } });
 $('#security').addEventListener('click', e => {
   const b = e.target.closest('[data-accept]'); if (!b) return;
@@ -547,6 +561,15 @@ $('#security').addEventListener('click', e => {
   if (demo) { const sec = m.result.metrics.security; sec.new_ports = []; sec.new_admins = []; render(); return toast('Принято как норма (демо).'); }
   ask(`Сделать текущие порты и администраторов «${clip(m.name, 40)}» эталоном? Отличия от него перестанут быть тревогой.`, () => act(() => api(`/api/monitors/${m.id}/security-baseline`, { method: 'POST' }), 'Эталон обновлён'));
 });
+
+// ── TV-режим: крупные карточки без кнопок для второго монитора / NOC-экрана. ?tv в адресе — для киоска.
+function setTv(on) {
+  document.body.classList.toggle('tv', on);
+  $('#tv').setAttribute('aria-pressed', String(on));
+  try { localStorage.setItem('pulsewatch.deck.tv', String(on)); } catch { /* нет хранилища */ }
+}
+$('#tv').addEventListener('click', () => setTv(!document.body.classList.contains('tv')));
+{ let saved = false; try { saved = localStorage.getItem('pulsewatch.deck.tv') === 'true'; } catch { /* нет хранилища */ } setTv(new URLSearchParams(location.search).has('tv') || saved); }
 
 // ── Командная палитра: «/» или Ctrl+K ───────────────
 function openPalette() { const d = $('#palette'); if (!d.open) { d.showModal(); $('#palette-input').value = ''; paletteList(''); $('#palette-input').focus(); } }
@@ -573,7 +596,7 @@ document.addEventListener('keydown', e => {
     j: () => move(1), k: () => move(-1),
     Enter: () => m && openDetail(m.id),
     a: () => m && ackFor(m), c: () => m && checkHost(m), e: () => m && openEdit(m), p: () => m && togglePause(m), m: () => m && openMaint(m),
-    n: openAdd, s: () => setSound(!sound), '?': () => $('#help').showModal()
+    n: openAdd, s: () => setSound(!sound), t: () => setTv(!document.body.classList.contains('tv')), '?': () => $('#help').showModal()
   };
   // Стрелки — только когда фокус уже на карточке, чтобы не ломать прокрутку страницы
   if (document.activeElement?.classList.contains('unit') && ['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft'].includes(e.key)) { e.preventDefault(); return move(['ArrowDown', 'ArrowRight'].includes(e.key) ? 1 : -1); }
@@ -610,19 +633,16 @@ function demoData() {
       mk('db-01', 'push', '', 'up', 0, 'Агент на связи · OK', { cpu: 64, ram: 81, disk: 41, platform: 'linux', hostname: 'db-01', os: 'Ubuntu 24.04.1 LTS', uptime_seconds: 86400 * 19, disks: [{ mount: '/', used: 41, total_gb: 80 }, { mount: '/var/lib/postgresql', used: 79, total_gb: 1000 }], services: svc(['postgresql', 'active'], ['pgbouncer', 'active'], ['ssh', 'active']) }),
       mk('win-desk-02', 'push', '', 'up', 0, 'Агент на связи · OK', { cpu: 23, ram: 61, disk: 66, platform: 'win32', hostname: 'DESK-02', os: 'Windows 11 Pro 24H2', uptime_seconds: 3600 * 7, disks: [{ mount: 'C:', used: 66, total_gb: 1000 }], services: svc(['WinDefend', 'running'], ['sshd', 'running'], ['wuauserv', 'running']), security: { auth_failed: 0, rdp_failed: 0, failed_ips: [], listen_ports: [22], admins: ['Administrator'], firewall: 'active', defender: 'on', new_ports: [], new_admins: [] } }),
       mk('api-public', 'http', 'https://api.example.net/health', 'up', 112, 'HTTP 200 · OK', null, { uptime: 99.97 }),
-      mk('game-eu-01:27015', 'tcp', 'eu1.example.net', 'down', null, 'TCP 27015 закрыт', null, { uptime: 98.4, history: hist(33) })
+      mk('EU-1 · Survival', 'game', 'eu1.example.net', 'down', null, 'Нет ответа A2S за 5 с', null, { uptime: 98.4, history: hist(33), port: 27015 }),
+      mk('EU-2 · Arena', 'game', 'eu2.example.net', 'degraded', 31, '40/40 · de_harbor · Сервер заполнен', { game: { name: 'EU-2 Arena | 128 tick', map: 'de_harbor', game: 'Counter-Strike 2', players: 40, max_players: 40, bots: 0, vac: true, password: false } }, { port: 27015, history: hist(34, 'degraded') }),
+      mk('US-1 · Arena', 'game', 'us1.example.net', 'up', 118, '12/40 · de_canyon', { game: { name: 'US-1 Arena', map: 'de_canyon', game: 'Counter-Strike 2', players: 12, max_players: 40, bots: 2, vac: true, password: false } }, { port: 27015 })
     ],
     incidents: [
       { id: 'i1', name: 'game-eu-01', severity: 'down', started_at: now - 6 * 60000, ended_at: null, detail: 'gameserver.service: exit-code 137 (OOM killer)', acknowledged: 0 },
-      { id: 'i2', name: 'game-eu-01:27015', severity: 'down', started_at: now - 5 * 60000, ended_at: null, detail: 'TCP 27015 закрыт', acknowledged: 0 },
+      { id: 'i2', name: 'EU-1 · Survival', severity: 'down', started_at: now - 5 * 60000, ended_at: null, detail: 'Нет ответа A2S за 5 с', acknowledged: 0 },
       { id: 'i3', name: 'win-build-01', severity: 'degraded', started_at: now - 34 * 60000, ended_at: null, detail: 'Диск D: 94% · порог 90%', acknowledged: 1 },
       { id: 'i4', name: 'api-public', severity: 'down', started_at: now - 190 * 60000, ended_at: now - 186 * 60000, detail: 'HTTP 502, ожидается 200', acknowledged: 1 }
     ],
-    games: [
-      { name: 'EU-1 · Survival', map: 'нет ответа A2S', players: 0, max: 64, tick: 0, state: 'crit' },
-      { name: 'EU-2 · Arena', map: 'de_harbor', players: 38, max: 40, tick: 64, state: 'ok' },
-      { name: 'US-1 · Arena', map: 'de_canyon', players: 12, max: 40, tick: 61, state: 'warn' }
-    ]
   };
 }
 
