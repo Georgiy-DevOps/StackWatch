@@ -335,3 +335,8 @@ body.tv .unit { cursor: default; }
   .unit-grid { grid-template-columns: 1fr; }
   .banner { margin: 10px 14px 0; }
 }
+/* HIDS: целостность и CVE в окне хоста */
+.detail-hids { margin-top: 14px; }
+.detail-hids h3 { margin: 0 0 8px; font: 600 11px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.detail-hids .kv li.crit b { color: var(--crit); } .detail-hids .kv li.warn b { color: var(--warn); } .detail-hids .kv li.ok b { color: var(--ok); }
+.detail-hids a { color: var(--text); }
