@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>StackWatch · Command Deck</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/next/style.css">
+  <!-- Без inline-скриптов и inline-стилей: страница работает под CSP style-src 'self' + Trusted Types -->
+  <script src="/next/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#deck">К содержимому</a>
+  <header class="hud">
+    <a class="logo" href="/next" aria-label="StackWatch Command Deck"><span class="logo-mark" aria-hidden="true"></span><span>STACK<b>WATCH</b></span></a>
+    <div class="fleet" aria-label="Состояние парка серверов">
+      <div class="fleet-readout"><strong id="fleet-ok">—</strong><span id="fleet-caption">хостов в строю</span></div>
+      <div class="fleet-bar" id="fleet-bar" role="img" aria-label="Статусы хостов"></div>
+    </div>
+    <div class="threat" id="threat" aria-live="polite"><span class="threat-label">Уровень угрозы</span><span class="threat-pips" id="threat-pips" aria-hidden="true"></span><strong id="threat-text">—</strong></div>
+    <div class="hud-actions">
+      <button class="cmd" id="open-palette" type="button" aria-keyshortcuts="Control+K /"><span>Поиск хостов</span><kbd>/</kbd></button>
+      <a class="ghost" href="/" title="Классический интерфейс">Классика</a>
+      <button class="ghost" id="logout" type="button" hidden>Выйти</button>
+    </div>
+  </header>
+
+  <div id="mode-banner" class="banner" hidden></div>
+
+  <main id="deck" class="deck">
+    <section class="units" aria-labelledby="units-title">
+      <div class="section-head">
+        <h1 id="units-title">Хосты</h1>
+        <div class="toolbar">
+          <button class="btn" id="check-all" type="button">Проверить все</button>
+          <button class="btn primary" id="add-host" type="button">+ Хост</button>
+        </div>
+        <div class="filters" role="group" aria-label="Фильтр">
+          <button type="button" data-filter="all" aria-pressed="true">Все</button>
+          <button type="button" data-filter="attention" aria-pressed="false">Требуют внимания</button>
+          <button type="button" data-filter="linux" aria-pressed="false">Linux</button>
+          <button type="button" data-filter="windows" aria-pressed="false">Windows</button>
+        </div>
+      </div>
+      <div class="unit-grid" id="unit-grid"></div>
+    </section>
+
+    <aside class="rail">
+      <section class="panel feed" aria-labelledby="feed-title">
+        <h2 id="feed-title">Лента событий</h2>
+        <ol class="feed-list" id="feed"></ol>
+      </section>
+      <section class="panel soon" aria-labelledby="sec-title">
+        <h2 id="sec-title">Безопасность <span class="tag">P1</span></h2>
+        <ul class="kv" id="security"></ul>
+      </section>
+      <section class="panel soon" aria-labelledby="game-title">
+        <h2 id="game-title">Игровые серверы <span class="tag">P2</span></h2>
+        <ul class="game-list" id="games"></ul>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="statusline"><span id="engine">Подключение…</span><span id="clock"></span></footer>
+
+  <!-- Вход: ключ доступа уходит только POST-запросом на /api/login, cookie HttpOnly + SameSite=Strict -->
+  <dialog id="login" aria-labelledby="login-title">
+    <form id="login-form" class="form" novalidate>
+      <h2 id="login-title">Вход в StackWatch</h2>
+      <label>Ключ доступа<input id="login-key" type="password" autocomplete="current-password" required maxlength="512"></label>
+      <p class="form-error" id="login-error" role="alert"></p>
+      <div class="form-actions"><button type="button" class="btn" id="login-demo">Показать демо</button><button class="btn primary" type="submit">Войти</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="add" aria-labelledby="add-title">
+    <form id="add-form" class="form" novalidate>
+      <div class="dialog-head"><h2 id="add-title">Новый хост</h2><button type="button" class="x" data-close="add" aria-label="Закрыть">×</button></div>
+      <div class="kinds" role="radiogroup" aria-label="Тип проверки">
+        <label><input type="radio" name="kind" value="push" checked><span><b>Push-агент</b><small>Windows / Linux, метрики, службы, юниты</small></span></label>
+        <label><input type="radio" name="kind" value="http"><span><b>HTTP</b><small>код ответа и TLS</small></span></label>
+        <label><input type="radio" name="kind" value="tcp"><span><b>TCP</b><small>открыт ли порт</small></span></label>
+        <label><input type="radio" name="kind" value="agent"><span><b>Pull-агент</b><small>старый agent.mjs по HTTPS</small></span></label>
+      </div>
+      <div class="grid2">
+        <label>Название<input name="name" required maxlength="80" placeholder="win-build-01"></label>
+        <label>Окружение<select name="environment"><option value="prod">Production</option><option value="staging">Staging</option><option value="dev">Dev</option></select></label>
+        <label class="wide" id="f-target"><span id="target-label">Описание (необязательно)</span><input name="target" maxlength="2048" placeholder="Windows 11 · билд-машина"></label>
+        <label id="f-port" hidden>Порт<input name="port" type="number" min="1" max="65535" value="22"></label>
+        <label class="wide" id="f-token" hidden>Токен агента<input name="agent_token" type="password" autocomplete="new-password" maxlength="512"></label>
+        <label>Интервал, с<input name="interval_seconds" type="number" min="10" max="3600" value="30"></label>
+        <label>Ошибок до тревоги<input name="failure_threshold" type="number" min="1" max="10" value="2"></label>
+      </div>
+      <p class="form-error" id="add-error" role="alert"></p>
+      <div class="form-actions"><button type="button" class="btn" data-close="add">Отмена</button><button class="btn primary" type="submit">Добавить</button></div>
+    </form>
+  </dialog>
+
+  <!-- Ключ push-агента показывается один раз. Только textContent/value, без HTML. -->
+  <dialog id="key" aria-labelledby="key-title">
+    <div class="form">
+      <div class="dialog-head"><h2 id="key-title">Ключ push-агента</h2><button type="button" class="x" data-close="key" aria-label="Закрыть">×</button></div>
+      <p class="warn-note">Ключ показывается один раз и хранится только на сервере и хосте. Не отправляйте его в чаты и тикеты. Если ключ утёк, смените его на карточке хоста.</p>
+      <label>Ключ<span class="copy-row"><input id="key-value" readonly><button type="button" class="btn" data-copy="key-value">Копировать</button></span></label>
+      <p class="hint">Linux (Ubuntu 24.04), от root:</p>
+      <pre id="key-linux"></pre>
+      <p class="hint">Windows 11, PowerShell от администратора:</p>
+      <pre id="key-windows"></pre>
+      <div class="form-actions"><button type="button" class="btn primary" data-close="key">Готово</button></div>
+    </div>
+  </dialog>
+
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <div class="form">
+      <h2 id="confirm-title">Подтвердите</h2>
+      <p id="confirm-text"></p>
+      <div class="form-actions"><button type="button" class="btn" data-close="confirm">Отмена</button><button type="button" class="btn danger" id="confirm-ok">Да</button></div>
+    </div>
+  </dialog>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <dialog id="palette" aria-label="Поиск хостов">
+    <input id="palette-input" type="search" placeholder="Имя, адрес, служба…" autocomplete="off" aria-controls="palette-list">
+    <ul id="palette-list" role="listbox"></ul>
+  </dialog>
+</body>
+</html>
