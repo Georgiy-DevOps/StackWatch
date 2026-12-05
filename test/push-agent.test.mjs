@@ -113,3 +113,46 @@ test('real agent in push mode delivers signed metrics end to end', async t => {
   assert.equal(result.metrics.platform, process.platform);
   for (const k of ['cpu', 'ram', 'disk']) assert.ok(result.metrics[k] >= 0 && result.metrics[k] <= 100);
 });
+
+test('security telemetry: sanitized input, first packet becomes baseline, new ports and admins raise a warning', async t => {
+  // Санитизация: мусорные IP, порты и поля отбрасываются
+  const dirty = sanitizeMetrics({ cpu: 1, ram: 1, disk: 1, security: { auth_failed: 5, failed_ips: ['203.0.113.7', '<script>', '999.1.1.1', '2001:db8::1'], listen_ports: [22, 22, 70000, -1, 'x', 443], admins: ['root', 'bad\u0000name'], firewall: 'maybe', defender: 'on', extra: 'drop' } });
+  assert.deepEqual(dirty.security.failed_ips, ['203.0.113.7', '2001:db8::1']);
+  assert.deepEqual(dirty.security.listen_ports, [22, 443]);
+  assert.deepEqual(dirty.security.admins, ['badname', 'root']);
+  assert.equal(dirty.security.firewall, 'unknown');
+  assert.equal(dirty.security.extra, undefined);
+
+  const { call, headers } = await setup(t);
+  const { id, push_key } = await (await call('/api/monitors', { method: 'POST', headers, body: JSON.stringify({ name: 'ubuntu-hub', kind: 'push', interval_seconds: 30 }) })).json();
+  const body = sec => JSON.stringify({ cpu: 10, ram: 20, disk: 30, platform: 'linux', security: { listen_ports: [22, 443], admins: ['ubuntu'], firewall: 'active', auth_failed: 3, ...sec } });
+  // До первого security-пакета принять эталон нельзя
+  assert.equal((await call(`/api/monitors/${id}/security-baseline`, { method: 'POST', headers })).status, 409);
+  assert.equal((await push(call, id, push_key, body({}), String(Date.now() - 20000))).status, 202);
+  let m = (await (await call('/api/snapshot', { headers })).json()).monitors[0];
+  assert.deepEqual(m.security_baseline.ports, [22, 443]);
+  assert.equal(m.status, 'up');
+  // Новый порт и новый админ — предупреждение, но эталон не меняется сам
+  assert.equal((await push(call, id, push_key, body({ listen_ports: [22, 443, 4444], admins: ['ubuntu', 'mallory'] }), String(Date.now() - 10000))).status, 202);
+  m = (await (await call('/api/snapshot', { headers })).json()).monitors[0];
+  assert.match(m.result.detail, /Новые открытые порты: 4444/);
+  assert.match(m.result.detail, /Новые администраторы: mallory/);
+  assert.deepEqual(m.result.metrics.security.new_ports, [4444]);
+  assert.deepEqual(m.security_baseline.ports, [22, 443]);
+  // Эталон из формы подменить нельзя: PUT игнорирует security_baseline
+  await call(`/api/monitors/${id}`, { method: 'PUT', headers, body: JSON.stringify({ security_baseline: { ports: [1], admins: [] } }) });
+  m = (await (await call('/api/snapshot', { headers })).json()).monitors[0];
+  assert.deepEqual(m.security_baseline.ports, [22, 443]);
+  // PUT сбрасывает состояние — агент присылает пакет снова
+  assert.equal((await push(call, id, push_key, body({ listen_ports: [22, 443, 4444], admins: ['ubuntu', 'mallory'] }), String(Date.now() - 5000))).status, 202);
+  // «Принять как норму» берёт последний пакет с сервера; следующий такой же пакет уже без предупреждения
+  assert.equal((await call(`/api/monitors/${id}/security-baseline`, { method: 'POST', headers })).status, 200);
+  assert.equal((await push(call, id, push_key, body({ listen_ports: [22, 443, 4444], admins: ['ubuntu', 'mallory'] }))).status, 202);
+  m = (await (await call('/api/snapshot', { headers })).json()).monitors[0];
+  assert.deepEqual(m.security_baseline.ports, [22, 443, 4444]);
+  assert.doesNotMatch(m.result.detail, /Новые/);
+  // Выключенный файрвол — предупреждение
+  const r = resultFromMetrics({ cpu_warn: 90, ram_warn: 90, disk_warn: 90, security_baseline: { ports: [], admins: [] } }, sanitizeMetrics({ cpu: 1, ram: 1, disk: 1, security: { firewall: 'inactive', defender: 'off' } }));
+  assert.equal(r.status, 'degraded');
+  assert.match(r.detail, /Файрвол выключен/);
+});

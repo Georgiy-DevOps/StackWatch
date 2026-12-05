@@ -97,6 +97,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 DynamicUser=yes
+# Чтение журнала для подсчёта неудачных входов SSH (только чтение; отключается AGENT_SECURITY=0)
+SupplementaryGroups=systemd-journal
 EnvironmentFile=$conf/agent.env
 LoadCredential=push_key:$conf/push.key
 ExecStart=$node_bin $root/agent.mjs

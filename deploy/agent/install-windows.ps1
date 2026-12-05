@@ -60,6 +60,10 @@ foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {  # SYSTEM, Administrators
 $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier 'S-1-5-19'), 'Read', 'Allow')))  # LOCAL SERVICE
 Set-Acl -Path $keyFile -AclObject $acl
 
+# --- Чтение журнала Security (неудачные входы, RDP): LOCAL SERVICE в группу Event Log Readers ---
+# Только чтение журналов; прав администратора это не даёт.
+try { Add-LocalGroupMember -SID 'S-1-5-32-573' -Member 'NT AUTHORITY\LOCAL SERVICE' -ErrorAction Stop } catch { if ($_.FullyQualifiedErrorId -notlike 'MemberExists*') { Write-Warning "Не удалось добавить LOCAL SERVICE в Event Log Readers: $($_.Exception.Message). Неудачные входы показываться не будут." } }
+
 # --- Обёртка запуска: переменные окружения задаём явно, без глобальных System env ---
 $launcher = Join-Path $root 'run-agent.cmd'
 @"

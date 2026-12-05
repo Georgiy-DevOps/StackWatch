@@ -108,6 +108,8 @@ function render() {
   if (hadFocus && selected) $$('.unit').find(u => u.dataset.id === selected)?.focus({ preventScroll: true });
   $('#feed').replaceChildren(...feed());
   $('#security').replaceChildren(...security());
+  $('#minimap').replaceChildren(...minimap());
+  $('#timeline').replaceChildren(...timeline());
   $('#games').replaceChildren(...games());
   const e = state.engine;
   $('#engine').textContent = demo ? 'Демо-режим · данные не настоящие' : e?.last_tick ? `Движок проверок активен · тик ${fmtTime(e.last_tick)}` : 'Движок: нет данных';
@@ -156,7 +158,10 @@ function unit(m) {
   }
   const f = failed(m);
   if (f.length) card.append(h('div', { class: 'failed' }, h('b', {}, os === 'windows' ? 'Сбойные службы' : 'Упавшие юниты'), f.map(u => h('code', {}, clip(u, 40)))));
-  const flags = [mt.pending_reboot && 'Ждёт перезагрузки', mt.event_errors > 0 && `Критичных событий: ${Math.round(mt.event_errors)}`].filter(Boolean);
+  const sc = mt.security ?? {};
+  const flags = [mt.pending_reboot && 'Ждёт перезагрузки', mt.event_errors > 0 && `Критичных событий: ${Math.round(mt.event_errors)}`,
+    (sc.new_ports ?? []).length && `Новые порты: ${sc.new_ports.slice(0, 4).join(', ')}`, (sc.new_admins ?? []).length && 'Новый администратор',
+    sc.firewall === 'inactive' && 'Файрвол выкл', sc.defender === 'off' && 'Defender выкл', sc.auth_failed >= 20 && `Неудачных входов: ${Math.round(sc.auth_failed)}`].filter(Boolean);
   if (flags.length) card.append(h('div', { class: 'flags' }, flags.map(x => h('span', {}, x))));
 
   card.append(h('footer', { class: 'unit-foot' }, history(m.history), h('span', { class: 'detail' }, clip(m.result?.detail ?? '', 70)),
@@ -201,11 +206,63 @@ function feed() {
 }
 
 // Будущие панели (план P1/P2). В реальном режиме — честная заглушка, без выдуманных цифр.
+// Панель безопасности: сводка по security-телеметрии push-агентов (HIDS-lite).
 function security() {
-  const sec = state.security;
-  if (!sec) return [h('li', { class: 'muted' }, 'Появится вместе с security-модулем агента: неудачные входы SSH/RDP, новые порты, изменения sudoers, статус Defender/ufw.')];
-  return sec.map(([k, v, lvl]) => h('li', { class: lvl }, h('span', {}, k), h('b', {}, v)));
+  const hosts = state.monitors.filter(m => m.result?.metrics?.security);
+  if (!hosts.length) return [h('li', { class: 'muted' }, 'Нет данных: обновите push-агент до 2.2+ (Linux: журнал SSH, порты, sudo, ufw; Windows: вход/RDP, порты, Администраторы, Defender, файрвол).')];
+  const sum = k => hosts.reduce((a, m) => a + (Number(m.result.metrics.security[k]) || 0), 0);
+  const ips = [...new Set(hosts.flatMap(m => m.result.metrics.security.failed_ips ?? []))];
+  const items = [];
+  const row = (k, v, lvl, extra) => h('li', { class: lvl }, h('span', {}, k), h('b', {}, v), extra ?? null);
+  const fails = sum('auth_failed'), rdp = sum('rdp_failed');
+  items.push(row('Неудачные входы за интервал', `${fails}${ips.length ? ` · ${ips.length} IP` : ''}`, fails >= 20 ? 'warn' : 'ok'));
+  if (ips.length) items.push(h('li', { class: 'ips' }, ips.slice(0, 6).map(ip => h('code', { title: 'Источник неудачных входов' }, clip(ip, 45)))));
+  if (hosts.some(m => m.result.metrics.platform === 'win32')) items.push(row('Из них RDP', String(rdp), rdp ? 'warn' : 'ok'));
+  // По хостам: новые порты / админы относительно эталона — с кнопкой «Принять как норму»
+  for (const m of hosts) {
+    const sec = m.result.metrics.security, np = sec.new_ports ?? [], na = sec.new_admins ?? [];
+    if (!np.length && !na.length) continue;
+    const accept = h('button', { type: 'button', class: 'ack', 'data-accept': m.id, title: 'Сделать текущие порты и администраторов эталоном' }, 'Принять как норму');
+    items.push(h('li', { class: 'crit host-sec' }, h('span', {}, clip(m.name, 30)), h('b', {}, [np.length ? `порты ${np.slice(0, 6).join(', ')}` : '', na.length ? `админы ${na.slice(0, 3).map(a => clip(a, 24)).join(', ')}` : ''].filter(Boolean).join(' · ')), accept));
+  }
+  if (!hosts.some(m => (m.result.metrics.security.new_ports ?? []).length || (m.result.metrics.security.new_admins ?? []).length)) items.push(row('Новые порты и администраторы', 'нет', 'ok'));
+  const off = (k, bad) => hosts.filter(m => m.result.metrics.security[k] === bad).map(m => clip(m.name, 20));
+  const fwOff = off('firewall', 'inactive'), defOff = off('defender', 'off');
+  items.push(row('Файрвол', fwOff.length ? `выкл: ${fwOff.join(', ')}` : 'включён везде', fwOff.length ? 'crit' : 'ok'));
+  if (hosts.some(m => m.result.metrics.platform === 'win32')) items.push(row('Defender', defOff.length ? `выкл: ${defOff.join(', ')}` : 'включён', defOff.length ? 'crit' : 'ok'));
+  const certs = state.monitors.filter(m => typeof m.result?.tls_days === 'number').sort((a, b) => a.result.tls_days - b.result.tls_days)[0];
+  if (certs) items.push(row(`TLS ${clip(certs.name, 20)}`, `${certs.result.tls_days} дн.`, certs.result.tls_days < 14 ? 'crit' : certs.result.tls_days < 30 ? 'warn' : 'ok'));
+  return items;
 }
+
+// Мини-карта: колонки по окружениям, клетка = хост. Как миникарта в RTS: где «горит фронт».
+function minimap() {
+  const cols = ENVS.map(env => [env, state.monitors.filter(m => (m.environment ?? 'prod') === env)]).filter(([, list]) => list.length);
+  if (!cols.length) return [h('p', { class: 'muted' }, 'Пока пусто.')];
+  return cols.map(([env, list]) => h('div', { class: 'map-col' }, h('span', { class: 'map-env' }, env.toUpperCase()),
+    h('div', { class: 'map-cells' }, list.slice().sort((a, b) => rank(a) - rank(b)).map(m =>
+      h('button', { type: 'button', class: `cell ${m.status}${m.id === selected ? ' selected' : ''}`, 'data-map': m.id, title: `${clip(m.name, 40)} · ${LABEL[m.status] ?? m.status}`, 'aria-label': `${clip(m.name, 40)}, ${LABEL[m.status] ?? ''}` }, { windows: 'W', linux: 'L', net: 'N' }[osOf(m)])))));
+}
+
+// Таймлайн инцидентов за 24 ч: полоса на хост, отрезки = инциденты. «Реплей боя»: что упало первым.
+function timeline() {
+  const now = state.now ?? Date.now(), from = now - 86400000;
+  const list = (state.incidents ?? []).filter(i => (i.ended_at ?? now) >= from);
+  if (!list.length) return [h('p', { class: 'muted' }, 'За сутки инцидентов не было.')];
+  const byHost = new Map();
+  for (const i of list) { const k = String(i.name); if (!byHost.has(k)) byHost.set(k, []); byHost.get(k).push(i); }
+  const rows = [...byHost].sort((a, b) => Math.min(...a[1].map(i => i.started_at)) - Math.min(...b[1].map(i => i.started_at))).slice(0, 12);
+  const pos = ts => Math.max(0, Math.min(100, (ts - from) / 864000)); // % от суток
+  const axis = h('div', { class: 'tl-axis' }, [0, 4, 8, 12, 16, 20, 24].map(hh => { const t = h('span', {}, hh === 24 ? 'сейчас' : fmtTime(from + hh * 3600000)); t.style.setProperty('--x', `${hh / 24 * 100}%`); return t; }));
+  return [...rows.map(([name, incs]) => h('div', { class: 'tl-row' }, h('span', { class: 'tl-name', title: clip(name, 80) }, clip(name, 22)),
+    h('div', { class: 'tl-track' }, incs.map(i => {
+      const a = pos(Math.max(i.started_at, from)), b = pos(i.ended_at ?? now);
+      const seg = h('i', { class: `${i.severity === 'down' ? 'crit' : 'warn'}${i.ended_at ? '' : ' open'}`, title: `${fmtTime(i.started_at)}–${i.ended_at ? fmtTime(i.ended_at) : 'сейчас'} · ${clip(i.detail, 80)}` });
+      seg.style.setProperty('--a', `${a}%`); seg.style.setProperty('--w', `${Math.max(0.6, b - a)}%`);
+      return seg;
+    })))), axis];
+}
+
 function games() {
   const g = state.games;
   if (!g) return [h('li', { class: 'muted' }, 'Появится с gamedev-пробами: A2S/RCON, онлайн, tickrate, пинг по регионам.')];
@@ -315,6 +372,7 @@ $('#key').addEventListener('close', () => { $('#key-value').value = ''; });
 function select(id) {
   selected = id;
   $$('.unit').forEach(u => u.classList.toggle('selected', u.dataset.id === id));
+  $$('#minimap .cell').forEach(c => c.classList.toggle('selected', c.dataset.map === id));
 }
 function move(step) {
   const cards = $$('.unit'); if (!cards.length) return;
@@ -482,6 +540,14 @@ $('#sound').textContent = sound ? 'Звук: вкл' : 'Звук: выкл'; $('
 // После перезагрузки браузер не даёт звук без жеста: «разогреваем» AudioContext первым кликом по странице
 if (sound) document.addEventListener('pointerdown', e => { if (!e.target.closest('#sound') && sound) setSound(true, false); }, { once: true });
 
+$('#minimap').addEventListener('click', e => { const c = e.target.closest('[data-map]'); if (c) { select(c.dataset.map); openDetail(c.dataset.map); } });
+$('#security').addEventListener('click', e => {
+  const b = e.target.closest('[data-accept]'); if (!b) return;
+  const m = state.monitors.find(x => x.id === b.dataset.accept); if (!m) return;
+  if (demo) { const sec = m.result.metrics.security; sec.new_ports = []; sec.new_admins = []; render(); return toast('Принято как норма (демо).'); }
+  ask(`Сделать текущие порты и администраторов «${clip(m.name, 40)}» эталоном? Отличия от него перестанут быть тревогой.`, () => act(() => api(`/api/monitors/${m.id}/security-baseline`, { method: 'POST' }), 'Эталон обновлён'));
+});
+
 // ── Командная палитра: «/» или Ctrl+K ───────────────
 function openPalette() { const d = $('#palette'); if (!d.open) { d.showModal(); $('#palette-input').value = ''; paletteList(''); $('#palette-input').focus(); } }
 function paletteList(q) {
@@ -538,11 +604,11 @@ function demoData() {
     now,
     engine: { last_tick: now - 2000 },
     monitors: [
-      mk('game-eu-01', 'push', '', 'down', 0, 'Агент не присылает данные 140 с', { cpu: 97, ram: 88, disk: 71, platform: 'linux', hostname: 'game-eu-01', os: 'Ubuntu 24.04.1 LTS', uptime_seconds: 86400 * 3, disks: [{ mount: '/', used: 71, total_gb: 160 }, { mount: '/srv/game', used: 64, total_gb: 480 }], services: svc(['ssh', 'active'], ['gameserver', 'failed'], ['ufw', 'active']), failed_units: ['gameserver.service'] }, { uptime: 98.61, history: hist(32), last_push: now - 140000 }),
-      mk('win-build-01', 'push', '', 'degraded', 0, 'Диск: 94% · Службы не работают: Spooler · Ждёт перезагрузки', { cpu: 41, ram: 72, disk: 94, platform: 'win32', hostname: 'WIN-BUILD-01', os: 'Windows 11 Pro 24H2', uptime_seconds: 86400 * 12, disks: [{ mount: 'C:', used: 58, total_gb: 512 }, { mount: 'D:', used: 94, total_gb: 2000 }], services: svc(['W32Time', 'running'], ['TeamCity', 'running'], ['WinDefend', 'running'], ['Spooler', 'stopped']), failed_units: ['Spooler'], pending_reboot: true, event_errors: 2 }, { history: hist(30, 'degraded') }),
-      mk('hub-01', 'push', '', 'up', 0, 'Агент на связи · OK', { cpu: 12, ram: 38, disk: 33, platform: 'linux', hostname: 'hub-01', os: 'Ubuntu 24.04.1 LTS', uptime_seconds: 86400 * 41, disks: [{ mount: '/', used: 33, total_gb: 80 }, { mount: '/var/lib', used: 47, total_gb: 200 }], services: svc(['stackwatch', 'active'], ['caddy', 'active'], ['ssh', 'active'], ['ufw', 'active']) }),
+      mk('game-eu-01', 'push', '', 'down', 0, 'Агент не присылает данные 140 с', { cpu: 97, ram: 88, disk: 71, platform: 'linux', hostname: 'game-eu-01', os: 'Ubuntu 24.04.1 LTS', uptime_seconds: 86400 * 3, disks: [{ mount: '/', used: 71, total_gb: 160 }, { mount: '/srv/game', used: 64, total_gb: 480 }], services: svc(['ssh', 'active'], ['gameserver', 'failed'], ['ufw', 'active']), failed_units: ['gameserver.service'], security: { auth_failed: 214, failed_ips: ['203.0.113.24', '198.51.100.7', '192.0.2.99'], listen_ports: [22, 27015], admins: ['ubuntu'], firewall: 'active', new_ports: [], new_admins: [] } }, { uptime: 98.61, history: hist(32), last_push: now - 140000 }),
+      mk('win-build-01', 'push', '', 'degraded', 0, 'Диск: 94% · Службы не работают: Spooler · Ждёт перезагрузки', { cpu: 41, ram: 72, disk: 94, platform: 'win32', hostname: 'WIN-BUILD-01', os: 'Windows 11 Pro 24H2', uptime_seconds: 86400 * 12, disks: [{ mount: 'C:', used: 58, total_gb: 512 }, { mount: 'D:', used: 94, total_gb: 2000 }], services: svc(['W32Time', 'running'], ['TeamCity', 'running'], ['WinDefend', 'running'], ['Spooler', 'stopped']), failed_units: ['Spooler'], pending_reboot: true, event_errors: 2, security: { auth_failed: 6, rdp_failed: 6, failed_ips: ['198.51.100.7'], listen_ports: [3389, 4444, 8111], admins: ['Administrator', 'builder'], firewall: 'active', defender: 'on', new_ports: [4444], new_admins: [] } }, { history: hist(30, 'degraded') }),
+      mk('hub-01', 'push', '', 'up', 0, 'Агент на связи · OK', { cpu: 12, ram: 38, disk: 33, platform: 'linux', hostname: 'hub-01', os: 'Ubuntu 24.04.1 LTS', uptime_seconds: 86400 * 41, disks: [{ mount: '/', used: 33, total_gb: 80 }, { mount: '/var/lib', used: 47, total_gb: 200 }], services: svc(['stackwatch', 'active'], ['caddy', 'active'], ['ssh', 'active'], ['ufw', 'active']), security: { auth_failed: 12, failed_ips: ['203.0.113.24'], listen_ports: [22, 80, 443], admins: ['ubuntu'], firewall: 'active', new_ports: [], new_admins: [] } }),
       mk('db-01', 'push', '', 'up', 0, 'Агент на связи · OK', { cpu: 64, ram: 81, disk: 41, platform: 'linux', hostname: 'db-01', os: 'Ubuntu 24.04.1 LTS', uptime_seconds: 86400 * 19, disks: [{ mount: '/', used: 41, total_gb: 80 }, { mount: '/var/lib/postgresql', used: 79, total_gb: 1000 }], services: svc(['postgresql', 'active'], ['pgbouncer', 'active'], ['ssh', 'active']) }),
-      mk('win-desk-02', 'push', '', 'up', 0, 'Агент на связи · OK', { cpu: 23, ram: 61, disk: 66, platform: 'win32', hostname: 'DESK-02', os: 'Windows 11 Pro 24H2', uptime_seconds: 3600 * 7, disks: [{ mount: 'C:', used: 66, total_gb: 1000 }], services: svc(['WinDefend', 'running'], ['sshd', 'running'], ['wuauserv', 'running']) }),
+      mk('win-desk-02', 'push', '', 'up', 0, 'Агент на связи · OK', { cpu: 23, ram: 61, disk: 66, platform: 'win32', hostname: 'DESK-02', os: 'Windows 11 Pro 24H2', uptime_seconds: 3600 * 7, disks: [{ mount: 'C:', used: 66, total_gb: 1000 }], services: svc(['WinDefend', 'running'], ['sshd', 'running'], ['wuauserv', 'running']), security: { auth_failed: 0, rdp_failed: 0, failed_ips: [], listen_ports: [22], admins: ['Administrator'], firewall: 'active', defender: 'on', new_ports: [], new_admins: [] } }),
       mk('api-public', 'http', 'https://api.example.net/health', 'up', 112, 'HTTP 200 · OK', null, { uptime: 99.97 }),
       mk('game-eu-01:27015', 'tcp', 'eu1.example.net', 'down', null, 'TCP 27015 закрыт', null, { uptime: 98.4, history: hist(33) })
     ],
@@ -552,7 +618,6 @@ function demoData() {
       { id: 'i3', name: 'win-build-01', severity: 'degraded', started_at: now - 34 * 60000, ended_at: null, detail: 'Диск D: 94% · порог 90%', acknowledged: 1 },
       { id: 'i4', name: 'api-public', severity: 'down', started_at: now - 190 * 60000, ended_at: now - 186 * 60000, detail: 'HTTP 502, ожидается 200', acknowledged: 1 }
     ],
-    security: [['Неудачные входы SSH, 1 ч', '214 · 3 IP', 'warn'], ['Неудачные входы RDP, 1 ч', '0', 'ok'], ['Новые порты на прослушке', 'нет', 'ok'], ['Изменения sudoers / Администраторов', 'нет', 'ok'], ['Defender / ufw', 'активны', 'ok'], ['TLS-сертификат hub-01', '61 дн.', 'ok']],
     games: [
       { name: 'EU-1 · Survival', map: 'нет ответа A2S', players: 0, max: 64, tick: 0, state: 'crit' },
       { name: 'EU-2 · Arena', map: 'de_harbor', players: 38, max: 40, tick: 64, state: 'ok' },
