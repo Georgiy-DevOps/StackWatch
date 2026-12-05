@@ -377,6 +377,38 @@ document.addEventListener('click', async e => {
   const copy = e.target.closest('[data-copy]');
   if (copy) { try { await navigator.clipboard.writeText($(`#${copy.dataset.copy}`).value); toast('Скопировано'); } catch { toast('Не удалось скопировать — выделите вручную.', true); } }
 });
+// ── Gate ─────────────────────────────────────────────
+function openGate(action, id) {
+  if (!['ssh', 'desktop'].includes(action) || !isId(id)) return;
+  if (demo) return toast('Это демо: войдите, чтобы открыть хост в Gate.');
+  // Переход на собственную схему: если Gate не установлен, браузер просто ничего не сделает
+  location.href = `gate://${action}/${id}`;
+}
+async function gateList() {
+  const list = await api('/api/gate/tokens');
+  $('#gate-list').replaceChildren(...(list.length ? list.slice(0, 20).map(t => {
+    const b = h('button', { type: 'button', class: 'btn danger-outline' }, 'Отозвать');
+    b.addEventListener('click', () => ask(`Отозвать токен «${clip(t.name, 40)}»? Gate на этом устройстве перестанет видеть статусы.`, () => act(async () => { if (isId(t.id)) await api(`/api/gate/tokens/${t.id}`, { method: 'DELETE' }); await gateList(); }, 'Токен отозван')));
+    return h('li', {}, h('span', {}, clip(t.name, 40)), h('time', {}, t.last_used ? `был ${ago(Date.now() - t.last_used)} назад` : 'не использовался'), b);
+  }) : [h('li', { class: 'muted' }, 'Токенов пока нет.')]));
+}
+$('#open-gate').addEventListener('click', async () => {
+  if (demo) return toast('Это демо: войдите, чтобы управлять токенами Gate.');
+  $('#gate-new').hidden = true; $('#gate-token').value = ''; $('#gate-name').value = '';
+  try { await gateList(); $('#gate').showModal(); } catch (e) { if (e instanceof AuthError) return showLogin(); toast(e.message, true); }
+});
+$('#gate-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    const r = await api('/api/gate/tokens', { method: 'POST', body: JSON.stringify({ name: $('#gate-name').value }) });
+    if (!/^gate_[a-f\d]{64}$/.test(String(r.token))) return toast('Сервер вернул токен в неожиданном формате.', true);
+    $('#gate-token').value = r.token; $('#gate-new').hidden = false; $('#gate-name').value = ''; $('#gate-token').select();
+    await gateList();
+  } catch (err) { toast(err.message, true); }
+});
+// Токен не остаётся в DOM после закрытия окна
+$('#gate').addEventListener('close', () => { $('#gate-token').value = ''; $('#gate-new').hidden = true; });
+
 // Ключ не должен висеть в DOM после закрытия окна любым способом (Esc тоже).
 $('#key').addEventListener('close', () => { $('#key-value').value = ''; });
 
@@ -432,6 +464,9 @@ async function openDetail(id, range = detailRange) {
     btn(mm.enabled === false ? 'Запустить · p' : 'Пауза · p', () => togglePause(mm)),
     btn(`Техработы · m${mm.maintenance?.mode && mm.maintenance.mode !== 'off' ? ' ●' : ''}`, () => openMaint(mm)),
     mm.kind === 'push' ? btn('Сменить ключ', () => ask(`Выпустить новый ключ для «${clip(mm.name, 60)}»? Старый перестанет работать сразу.`, () => act(async () => { const r = await api(`/api/monitors/${mm.id}/push-key`, { method: 'POST' }); showKey(mm.id, r.push_key); }))) : null,
+    // Gate: ссылка несёт только id хоста; адрес и креды Gate берёт из своего каталога и спрашивает подтверждение
+    mm.kind === 'push' && isId(mm.id) ? btn('SSH в Gate', () => openGate('ssh', mm.id)) : null,
+    mm.kind === 'push' && isId(mm.id) && (mt.gate?.rdp === 'loopback' || (mt.platform === 'win32' && mt.gate?.rdp === 'public')) ? btn('Рабочий стол в Gate', () => openGate('desktop', mm.id)) : null,
     btn('Удалить', () => ask(`Удалить «${clip(mm.name, 60)}» вместе с историей? Это не отменить.`, () => act(async () => { await api(`/api/monitors/${mm.id}`, { method: 'DELETE' }); $('#detail').close(); }, 'Хост удалён')), 'danger-outline')].filter(Boolean));
   const pts = Array.isArray(detail.series?.points) ? detail.series.points : [];
   const charts = [['cpu', 'CPU', '%', mm.cpu_warn, 100], ['ram', 'RAM', '%', mm.ram_warn, 100], ['disk', 'Диск', '%', mm.disk_warn, 100], ['latency', 'Отклик', 'мс', mm.latency_warn_ms, null]]
