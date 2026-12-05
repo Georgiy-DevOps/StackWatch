@@ -124,6 +124,11 @@ export async function createApp(options = {}) {
         let data; try { data = JSON.parse(raw.toString('utf8')); } catch { throw new InputError('Некорректный JSON.'); }
         const metrics = sanitizeMetrics(data);
         store.markPush(m.id, ts);
+        // Первый security-пакет становится эталоном («нормой»): дальше тревожат только отличия от него
+        if (!m.security_baseline && metrics.security?.listen_ports && metrics.security?.admins) {
+          m.security_baseline = { ports: metrics.security.listen_ports, admins: metrics.security.admins, at: Date.now() };
+          store.setSecurityBaseline(m.id, m.security_baseline);
+        }
         if (m.enabled) store.record(m, resultFromMetrics(m, metrics), Date.now(), engine.channels(m));
         return json(res, 202, { ok: true, interval_seconds: m.interval_seconds });
       }
@@ -186,6 +191,14 @@ export async function createApp(options = {}) {
           const id = store.add(config); engine.tick();
           // Ключ push-агента показываем один раз, при создании; в snapshot он не попадает
           return json(res, 201, config.kind === 'push' ? { id, push_key: config.push_key } : { id });
+        }
+        // «Принять как норму»: эталон берётся из последнего пакета на сервере, а не из тела запроса
+        const accept = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/security-baseline$/);
+        if (accept && method === 'POST') {
+          const sec = JSON.parse(store.state(accept[1])?.result ?? 'null')?.metrics?.security;
+          if (!sec?.listen_ports || !sec?.admins) throw new InputError('Агент ещё не прислал данные безопасности.', 409);
+          store.setSecurityBaseline(accept[1], { ports: sec.listen_ports, admins: sec.admins, at: Date.now() });
+          return json(res, 200, { ok: true });
         }
         const rotate = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/push-key$/);
         if (rotate && method === 'POST') { const key = newPushKey(); store.rotatePushKey(rotate[1], key); return json(res, 200, { push_key: key }); }

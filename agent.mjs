@@ -12,7 +12,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const round = n => Math.round(Math.min(100, Math.max(0, n)) * 10) / 10;
 const digest = v => createHash('sha256').update(v).digest();
 const diskPath = process.env.AGENT_DISK_PATH ?? path.parse(process.cwd()).root;
@@ -76,6 +76,51 @@ async function linuxExtras() {
   return extras;
 }
 
+// --- Безопасность (Linux) ---
+// Только чтение и только то, что доступно непривилегированному DynamicUser:
+//  - /proc/net/tcp{,6}: порты на прослушке, доступные снаружи (не loopback);
+//  - /etc/group: члены sudo/wheel/admin;
+//  - journal (нужна группа systemd-journal, её даёт unit): неудачные входы SSH за интервал;
+//  - systemctl is-active ufw: включён ли файрвол.
+// Ничего не меняем и не выполняем по команде сервера: канал односторонний.
+const LOOPBACK = new Set(['0100007F', '00000000000000000000000001000000', '0000000000000000FFFF00000100007F']);
+function linuxListenPorts() {
+  const set = new Set();
+  for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    let text; try { text = readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n').slice(1)) {
+      const cols = line.trim().split(/\s+/);
+      if (cols[3] !== '0A') continue; // 0A = LISTEN
+      const [addr, port] = (cols[1] ?? '').split(':');
+      if (!LOOPBACK.has(addr)) set.add(parseInt(port, 16));
+    }
+  }
+  return [...set].filter(p => p > 0).sort((a, b) => a - b).slice(0, 128);
+}
+function linuxAdmins() {
+  try {
+    const members = new Set();
+    for (const line of readFileSync('/etc/group', 'utf8').split('\n')) {
+      const [name, , , list = ''] = line.split(':');
+      if (['sudo', 'wheel', 'admin'].includes(name)) for (const u of list.split(',')) if (u.trim()) members.add(u.trim());
+    }
+    return [...members].sort();
+  } catch { return null; }
+}
+async function linuxSecurity(windowSeconds) {
+  const sec = { listen_ports: linuxListenPorts(), admins: linuxAdmins() };
+  const fw = await run('systemctl', ['is-active', 'ufw']);
+  sec.firewall = fw?.trim() === 'active' ? 'active' : fw === null ? 'unknown' : 'inactive';
+  // _COMM — имя процесса; в OpenSSH 9.8+ проверку пароля делает sshd-session
+  const log = await run('journalctl', ['--no-pager', '-q', '-o', 'cat', `--since=-${Math.max(10, windowSeconds)}s`, '_COMM=sshd', '_COMM=sshd-session']);
+  if (log !== null) {
+    const fails = log.split('\n').filter(l => /Failed (password|publickey)|Invalid user|authentication failure/.test(l));
+    sec.auth_failed = fails.length;
+    sec.failed_ips = [...new Set(fails.map(l => l.match(/from ([\da-fA-F.:]+) port/)?.[1]).filter(Boolean))].slice(0, 10);
+  }
+  return sec;
+}
+
 // --- Windows ---
 // Скрипт статический; имена служб и интервал приходят через переменные окружения, а не склейкой строк,
 // поэтому PowerShell-инъекция через конфигурацию невозможна. WMIC не используем: в Windows 11 24H2 его нет.
@@ -91,6 +136,22 @@ $r.pending_reboot = (Test-Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVers
 $since = (Get-Date).AddSeconds(-[int]$env:SW_WINDOW)
 $ev = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Level = 1,2; StartTime = $since } -ErrorAction SilentlyContinue
 if ($?) { $r.event_errors = @($ev).Count } elseif ($Error[0].FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $r.event_errors = 0 }
+# Безопасность: только чтение. Журнал Security доступен LOCAL SERVICE через группу Event Log Readers (её добавляет установщик).
+$sec = @{}
+$sec.listen_ports = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalAddress -notin @('127.0.0.1', '::1') } | ForEach-Object { [int]$_.LocalPort } | Sort-Object -Unique)
+$sec.admins = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Name })
+$fw = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue)
+if ($fw.Count) { $sec.firewall = $(if (@($fw | Where-Object { -not $_.Enabled }).Count) { 'inactive' } else { 'active' }) }
+$mp = Get-MpComputerStatus -ErrorAction SilentlyContinue
+if ($mp) { $sec.defender = $(if ($mp.RealTimeProtectionEnabled) { 'on' } else { 'off' }) }
+try {
+  # 4625 — неудачный вход; Properties[10] = LogonType (10 — RDP), Properties[19] = IP
+  $fails = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = $since } -ErrorAction Stop)
+  $sec.auth_failed = $fails.Count
+  $sec.rdp_failed = @($fails | Where-Object { $_.Properties[10].Value -eq 10 }).Count
+  $sec.failed_ips = @($fails | ForEach-Object { [string]$_.Properties[19].Value } | Where-Object { $_ -and $_ -ne '-' } | Select-Object -Unique -First 10)
+} catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $sec.auth_failed = 0; $sec.rdp_failed = 0; $sec.failed_ips = @() } }
+$r.security = $sec
 $r | ConvertTo-Json -Depth 4 -Compress
 `;
 async function windowsExtras(windowSeconds) {
@@ -100,6 +161,7 @@ async function windowsExtras(windowSeconds) {
     const data = JSON.parse(out.trim());
     // ConvertTo-Json превращает массив из одного элемента в объект — нормализуем
     for (const k of ['disks', 'services']) if (data[k] && !Array.isArray(data[k])) data[k] = [data[k]];
+    for (const k of ['listen_ports', 'admins', 'failed_ips']) if (data.security && data.security[k] !== undefined && !Array.isArray(data.security[k])) data.security[k] = [data.security[k]];
     return data;
   } catch { return {}; }
 }
@@ -107,6 +169,9 @@ async function windowsExtras(windowSeconds) {
 async function collect(windowSeconds = 60) {
   const base = { cpu: cpuSample(), ram: ramSample(), hostname: os.hostname(), platform: process.platform, uptime_seconds: Math.floor(os.uptime()), agent_version: VERSION, sampled_at: new Date().toISOString() };
   const extras = process.platform === 'linux' ? await linuxExtras() : process.platform === 'win32' ? await windowsExtras(windowSeconds) : {};
+  // AGENT_SECURITY=0 отключает security-телеметрию (например, если журнал читать нельзя по политике)
+  if (process.platform === 'linux' && process.env.AGENT_SECURITY !== '0') extras.security = await linuxSecurity(windowSeconds);
+  if (process.env.AGENT_SECURITY === '0') delete extras.security;
   // disk = самый заполненный том: алерт должен сработать, даже если забит не системный диск
   const disk = extras.disks?.length ? Math.max(...extras.disks.map(d => d.used)) : diskSample().used;
   return { ...base, disk, ...extras };

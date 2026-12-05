@@ -72,6 +72,8 @@ HTTP ожидает точный код (по умолчанию 200) и не с
 - Linux: systemd `DynamicUser`, ключ через `LoadCredential`, `ProtectSystem=strict`, без capabilities. Windows: задача от `LOCAL SERVICE` (не SYSTEM), ACL на ключ без наследования.
 - Диагностика на хосте: `node agent.mjs --collect-once` печатает, что будет отправлено.
 
+Security-телеметрия (агент 2.2+, только чтение): неудачные входы и их IP (Linux: журнал sshd, Windows: событие 4625, отдельно RDP), порты на прослушке снаружи, члены sudo/wheel/admin или «Администраторы», состояние ufw/файрвола Windows и Defender. Первый пакет становится эталоном («нормой»): новый порт или новый администратор переводят хост в «Внимание», пока вы не нажмёте «Принять как норму» в панели безопасности. Эталон хранит сервер, из формы его подменить нельзя. Для чтения журналов установщик добавляет агенту группу `systemd-journal` (Linux) или `Event Log Readers` (Windows). Отключить: `AGENT_SECURITY=0`.
+
 Сервер на чистом Ubuntu 24.04 поднимается командой `sudo bash deploy/deploy-hub.sh [--domain monitor.example.com]`: Docker из официального репозитория, ufw (22/80/443), автообновления безопасности, Caddy с Let's Encrypt. Без `--domain` используется `<ip>.sslip.io`.
 
 ### Подключение агента Linux / Windows (pull, совместимость)
