@@ -35,6 +35,8 @@ const isId = v => /^[a-f\d-]{1,64}$/i.test(String(v ?? '')); // id из snapshot
 const LABEL = { up: 'В строю', down: 'Недоступен', degraded: 'Внимание', pending: 'Проверяем', unknown: 'Ждём данные', paused: 'Пауза', stale: 'Нет данных', maintenance: 'Техработы', recovering: 'Восстановление', watching: 'Наблюдаем' };
 const BAD = new Set(['down', 'degraded', 'pending', 'stale', 'watching']);
 const RUNNING = new Set(['running', 'active']);
+const ENVS = ['prod', 'staging', 'dev'];
+const GROUPS = ['all', 'attention', 'prod', 'staging', 'dev', 'linux', 'windows']; // клавиши 1–7
 
 // ОС: из метрик агента (platform), иначе — эвристика по имени. Только whitelist значений.
 function osOf(m) {
@@ -44,7 +46,7 @@ function osOf(m) {
   return /win/i.test(m.name) ? 'windows' : ['agent', 'push'].includes(m.kind) ? 'linux' : 'net';
 }
 
-let state = null, demo = false, filter = 'all';
+let state = null, demo = false, filter = 'all', selected = null;
 
 // ── Сеть ─────────────────────────────────────────────
 class AuthError extends Error {}
@@ -61,6 +63,7 @@ async function load() {
     const data = await api('/api/snapshot');
     if (!Array.isArray(data.monitors)) throw Error('Неожиданный ответ');
     $('#logout').hidden = !data.settings?.auth_enabled;
+    alarmOnNew(data.incidents ?? []);
     state = data; demo = false;
     banner(data.monitors.length ? null : 'Хостов пока нет. Нажмите «+ Хост» — для Windows и Linux лучше push-агент.');
     render();
@@ -76,7 +79,7 @@ function toast(text, bad = false) { const t = h('div', { class: `toast${bad ? ' 
 // Обёртка для действий: демо не трогает сервер, ошибки — в тост, 401 — в окно входа.
 async function act(fn, okText) {
   if (demo) return toast('Это демо: действие не отправлено на сервер.');
-  try { await fn(); if (okText) toast(okText); await load(); }
+  try { await fn(); if (okText) toast(okText); await load(); if ($('#detail').open && detailId) openDetail(detailId); }
   catch (e) { if (e instanceof AuthError) showLogin(); else toast(e.message, true); }
 }
 
@@ -98,9 +101,11 @@ function render() {
   $('#threat-pips').replaceChildren(...[1, 2, 3, 4, 5].map(i => h('i', { class: i <= threat ? 'on' : '' })));
   $('#threat-text').textContent = ['', 'Спокойно', 'Наблюдение', 'Повышенный', 'Высокий', 'Критический'][threat];
 
-  const visible = ms.filter(m => filter === 'all' || (filter === 'attention' ? BAD.has(m.status) || failed(m).length : osOf(m) === filter))
+  const hadFocus = $('#unit-grid').contains(document.activeElement);
+  const visible = ms.filter(m => filter === 'all' || (filter === 'attention' ? BAD.has(m.status) || failed(m).length : ENVS.includes(filter) ? m.environment === filter : osOf(m) === filter))
     .sort((a, b) => rank(a) - rank(b) || String(a.name).localeCompare(String(b.name)));
   $('#unit-grid').replaceChildren(...(visible.length ? visible.map(unit) : [h('p', { class: 'empty' }, ms.length ? 'Нет хостов под этот фильтр.' : 'Пока пусто.')]));
+  if (hadFocus && selected) $$('.unit').find(u => u.dataset.id === selected)?.focus({ preventScroll: true });
   $('#feed').replaceChildren(...feed());
   $('#security').replaceChildren(...security());
   $('#games').replaceChildren(...games());
@@ -115,7 +120,7 @@ function unit(m) {
   const mt = m.result?.metrics ?? {};
   const os = osOf(m);
   const subtitle = m.kind === 'push' ? [mt.hostname, mt.os].filter(Boolean).join(' · ') || m.target || 'push-агент' : m.target;
-  const card = h('article', { class: `unit ${m.status}`, tabindex: '0', 'data-id': m.id, 'aria-label': `${clip(m.name, 60)}, ${LABEL[m.status] ?? ''}` },
+  const card = h('article', { class: `unit ${m.status}${m.id === selected ? ' selected' : ''}${m.enabled === false ? ' off' : ''}`, tabindex: '0', 'data-id': m.id, 'aria-label': `${clip(m.name, 60)}, ${LABEL[m.status] ?? ''}` },
     h('header', { class: 'unit-head' },
       h('span', { class: `os ${os}`, title: { windows: 'Windows', linux: 'Linux', net: 'Сетевая проверка' }[os] }, { windows: 'WIN', linux: 'LNX', net: 'NET' }[os]),
       h('div', { class: 'unit-id' }, h('strong', {}, clip(m.name, 40)), h('small', { title: clip(subtitle, 200) }, clip(subtitle, 52))),
@@ -226,7 +231,8 @@ $('#confirm-ok').addEventListener('click', async () => { $('#confirm').close(); 
 
 $('#check-all').addEventListener('click', () => act(async () => { const r = await api('/api/check', { method: 'POST' }); toast(`Поставлено в очередь: ${Number(r.queued) || 0}`); }));
 $('#unit-grid').addEventListener('click', e => {
-  const b = e.target.closest('button[data-act]'); if (!b) return;
+  const b = e.target.closest('button[data-act]');
+  if (!b) { const u = e.target.closest('.unit'); if (u) { select(u.dataset.id); openDetail(u.dataset.id); } return; }
   const id = b.closest('.unit')?.dataset.id, m = state.monitors.find(x => x.id === id);
   if (!m || (!demo && !isId(id))) return;
   if (b.dataset.act === 'check') act(() => api(`/api/monitors/${id}/check`, { method: 'POST' }), `Проверка ${clip(m.name, 30)} запущена`);
@@ -243,22 +249,44 @@ $('#feed').addEventListener('click', e => {
 
 // Форма добавления: поля зависят от типа проверки.
 function syncKind() {
-  const kind = $('#add-form').elements.kind.value;
+  const kind = $$('#add-form [name=kind]').find(r => r.checked)?.value ?? 'push';
   const t = $('#add-form').elements.target;
   $('#f-port').hidden = kind !== 'tcp'; $('#f-token').hidden = kind !== 'agent';
+  $('#f-status').hidden = kind !== 'http'; $('#f-latency').hidden = kind === 'push';
   t.required = kind !== 'push';
   $('#target-label').textContent = { push: 'Описание (необязательно)', http: 'URL', tcp: 'IP или домен', agent: 'Адрес агента /health' }[kind];
   t.placeholder = { push: 'Windows 11 · билд-машина', http: 'https://example.com/health', tcp: 'db.example.com', agent: 'https://server.example.com/health' }[kind];
 }
 $('#add-form').addEventListener('change', e => { if (e.target.name === 'kind') syncKind(); });
-$('#add-host').addEventListener('click', () => { if (demo) return toast('Это демо: войдите, чтобы добавлять хосты.'); $('#add-form').reset(); $('#add-error').textContent = ''; syncKind(); $('#add').showModal(); });
+let editingId = null;
+function openAdd() { if (demo) return toast('Это демо: войдите, чтобы добавлять хосты.'); editingId = null; $('#add-form').reset(); $$('#add-form [name=kind]').forEach(r => { r.disabled = false; }); $('#add-title').textContent = 'Новый хост'; $('#add-submit').textContent = 'Добавить'; $('#add-error').textContent = ''; syncKind(); $('#add').showModal(); }
+$('#add-host').addEventListener('click', openAdd);
+// Редактирование: тип проверки менять нельзя (у push-агента сломался бы ключ), секреты не подставляем.
+const EDIT_FIELDS = ['name', 'environment', 'target', 'port', 'interval_seconds', 'failure_threshold', 'cpu_warn', 'ram_warn', 'disk_warn', 'timeout_ms', 'latency_warn_ms', 'expected_status', 'recovery_threshold', 'repeat_minutes'];
+function openEdit(m) {
+  if (demo) return toast('Это демо: редактирование недоступно.');
+  const f = $('#add-form'); f.reset(); editingId = m.id;
+  $$('#add-form [name=kind]').forEach(r => { r.checked = r.value === m.kind; r.disabled = true; });
+  for (const k of EDIT_FIELDS) if (f.elements[k] && m[k] !== null && m[k] !== undefined) f.elements[k].value = String(m[k]);
+  $('#add-title').textContent = `Редактировать · ${clip(m.name, 40)}`; $('#add-submit').textContent = 'Сохранить'; $('#add-error').textContent = '';
+  syncKind(); if (m.kind === 'agent') f.elements.agent_token.placeholder = 'оставьте пустым, чтобы не менять';
+  $('#add').showModal();
+}
 $('#add-form').addEventListener('submit', async e => {
   e.preventDefault();
   const f = new FormData(e.target), kind = f.get('kind');
-  const payload = { name: f.get('name'), environment: f.get('environment'), kind, target: f.get('target'), interval_seconds: Number(f.get('interval_seconds')), failure_threshold: Number(f.get('failure_threshold')) };
-  if (kind === 'tcp') payload.port = Number(f.get('port'));
-  if (kind === 'agent') payload.agent_token = f.get('agent_token');
+  const num = k => Number(f.get(k));
+  const payload = { name: f.get('name'), environment: f.get('environment'), target: f.get('target'), interval_seconds: num('interval_seconds'), failure_threshold: num('failure_threshold'),
+    cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes') };
+  if (!editingId) payload.kind = kind;
+  if (kind === 'tcp') payload.port = num('port');
+  if (kind === 'agent' && f.get('agent_token')) payload.agent_token = f.get('agent_token');
   try {
+    if (editingId) {
+      if (!isId(editingId)) return;
+      await api(`/api/monitors/${editingId}`, { method: 'PUT', body: JSON.stringify(payload) });
+      $('#add').close(); toast('Сохранено'); await load(); if ($('#detail').open) openDetail(editingId); return;
+    }
     const r = await api('/api/monitors', { method: 'POST', body: JSON.stringify(payload) });
     $('#add').close(); toast('Хост добавлен');
     if (kind === 'push' && r.push_key) showKey(r.id, r.push_key);
@@ -283,6 +311,177 @@ document.addEventListener('click', async e => {
 // Ключ не должен висеть в DOM после закрытия окна любым способом (Esc тоже).
 $('#key').addEventListener('close', () => { $('#key-value').value = ''; });
 
+// ── Выбор карточки (как выделение юнита) ────────────
+function select(id) {
+  selected = id;
+  $$('.unit').forEach(u => u.classList.toggle('selected', u.dataset.id === id));
+}
+function move(step) {
+  const cards = $$('.unit'); if (!cards.length) return;
+  const i = cards.findIndex(u => u.dataset.id === selected);
+  const next = cards[(i + step + cards.length) % cards.length] ?? cards[0];
+  select(next.dataset.id); next.focus({ preventScroll: true }); next.scrollIntoView({ block: 'nearest' });
+}
+$('#unit-grid').addEventListener('focusin', e => { const u = e.target.closest('.unit'); if (u) select(u.dataset.id); });
+
+// ── Быстрые действия ────────────────────────────────
+function checkHost(m) {
+  if (m.kind === 'push') return toast('Push-агент присылает данные сам — проверять нечего.');
+  act(() => api(`/api/monitors/${m.id}/check`, { method: 'POST' }), `Проверка ${clip(m.name, 30)} запущена`);
+}
+function togglePause(m) {
+  const on = m.enabled === false;
+  act(() => api(`/api/monitors/${m.id}`, { method: 'PUT', body: JSON.stringify({ enabled: on }) }), on ? `${clip(m.name, 30)}: проверки возобновлены` : `${clip(m.name, 30)}: на паузе`);
+}
+function ackFor(m) {
+  const i = (state.incidents ?? []).find(x => !x.ended_at && !x.acknowledged && (x.monitor_id === m.id || x.name === m.name));
+  if (!i) return toast('У этого хоста нет непринятых инцидентов.');
+  if (demo) { i.acknowledged = 1; render(); return toast('Инцидент принят (демо).'); }
+  if (isId(i.id)) act(() => api(`/api/incidents/${i.id}/ack`, { method: 'POST' }), 'Инцидент принят. Проверки продолжаются.');
+}
+
+// ── Окно хоста ──────────────────────────────────────
+let detailId = null, detailRange = '1h', detailSeq = 0;
+async function openDetail(id, range = detailRange) {
+  const m = state.monitors.find(x => x.id === id); if (!m) return;
+  detailId = id; detailRange = range;
+  const seq = ++detailSeq; // защита от гонки: ответ старого запроса не перезапишет новый
+  let detail;
+  try { detail = demo ? demoDetail(m, range) : await api(`/api/monitors/${encodeURIComponent(id)}/detail?range=${encodeURIComponent(range)}`); }
+  catch (e) { if (e instanceof AuthError) return showLogin(); return toast(e.message, true); }
+  if (seq !== detailSeq) return;
+  const mm = detail.monitor ?? m, mt = mm.result?.metrics ?? {};
+  $('#detail-kind').textContent = `${{ push: 'PUSH-АГЕНТ', agent: 'PULL-АГЕНТ', http: 'HTTP', tcp: 'TCP' }[mm.kind] ?? 'ПРОВЕРКА'} · ${String(mm.environment ?? '').toUpperCase()}`;
+  $('#detail-title').textContent = clip(mm.name, 80);
+  $('#detail-sub').textContent = `${LABEL[mm.status] ?? mm.status} · ${clip(mm.result?.detail ?? '', 120)}`;
+  $$('#detail .ranges button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.range === range)));
+  const btn = (label, fn, cls = '') => { const b = h('button', { type: 'button', class: `btn ${cls}` }, label); b.addEventListener('click', fn); return b; };
+  $('#detail-actions').replaceChildren(...[
+    mm.kind !== 'push' ? btn('Проверить · c', () => checkHost(mm)) : null,
+    btn('Редактировать · e', () => openEdit(mm)),
+    btn(mm.enabled === false ? 'Запустить · p' : 'Пауза · p', () => togglePause(mm)),
+    btn(`Техработы · m${mm.maintenance?.mode && mm.maintenance.mode !== 'off' ? ' ●' : ''}`, () => openMaint(mm)),
+    mm.kind === 'push' ? btn('Сменить ключ', () => ask(`Выпустить новый ключ для «${clip(mm.name, 60)}»? Старый перестанет работать сразу.`, () => act(async () => { const r = await api(`/api/monitors/${mm.id}/push-key`, { method: 'POST' }); showKey(mm.id, r.push_key); }))) : null,
+    btn('Удалить', () => ask(`Удалить «${clip(mm.name, 60)}» вместе с историей? Это не отменить.`, () => act(async () => { await api(`/api/monitors/${mm.id}`, { method: 'DELETE' }); $('#detail').close(); }, 'Хост удалён')), 'danger-outline')].filter(Boolean));
+  const pts = Array.isArray(detail.series?.points) ? detail.series.points : [];
+  const charts = [['cpu', 'CPU', '%', mm.cpu_warn, 100], ['ram', 'RAM', '%', mm.ram_warn, 100], ['disk', 'Диск', '%', mm.disk_warn, 100], ['latency', 'Отклик', 'мс', mm.latency_warn_ms, null]]
+    .filter(([k]) => pts.some(p => typeof p[k] === 'number') && !(k === 'latency' && mm.kind === 'push'));
+  $('#detail-charts').replaceChildren(...(charts.length ? charts.map(c => chart(pts, ...c)) : [h('p', { class: 'muted' }, 'Пока нет данных за этот период.')]));
+  // Метаданные хоста и полный список служб/томов
+  const meta = [
+    ['Хост', [mt.hostname, mt.os].filter(Boolean).join(' · ')], ['Версия агента', mt.agent_version], ['Load 1/5/15', Array.isArray(mt.load) ? mt.load.map(Number).join(' / ') : null],
+    ['Загрузка', Number.isInteger(mt.uptime_seconds) ? ago(mt.uptime_seconds * 1000) : null], ['Последний пакет', mm.kind === 'push' ? (mm.last_push ? `${ago(Date.now() - mm.last_push)} назад` : 'ещё нет') : null],
+    ['Интервал', `${Number(mm.interval_seconds) || '—'} с · тревога после ${Number(mm.failure_threshold) || '—'} ошибок`], ['Пороги', `CPU ${mm.cpu_warn}% · RAM ${mm.ram_warn}% · диск ${mm.disk_warn}%`],
+    ['Техработы', maintText(mm.maintenance)],
+    ...(Array.isArray(mt.disks) ? mt.disks.slice(0, 32).map(d => [`Том ${clip(d.mount, 40)}`, `${pct(d.used) ?? '—'}%${typeof d.total_gb === 'number' ? ` из ${Math.round(d.total_gb)} ГБ` : ''}`]) : []),
+    ...(Array.isArray(mt.services) ? mt.services.slice(0, 64).map(sv => [`Служба ${clip(sv.name, 40)}`, clip(sv.status ?? sv.state, 20)]) : [])
+  ].filter(([, v]) => v !== null && v !== undefined && v !== '');
+  $('#detail-meta').replaceChildren(...meta.map(([k, v]) => h('li', { class: /^Служба/.test(k) ? (RUNNING.has(String(v).toLowerCase()) ? 'ok' : 'crit') : '' }, h('span', {}, k), h('b', {}, String(v)))));
+  const checks = Array.isArray(detail.checks) ? detail.checks.slice(0, 15) : [];
+  $('#detail-checks').replaceChildren(...(checks.length ? checks.map(c => h('li', { class: c.status === 'down' ? 'crit' : c.status === 'degraded' ? 'warn' : 'ok' },
+    h('time', {}, new Date(c.ts).toLocaleTimeString('ru-RU')), h('span', {}, clip(c.detail, 80)), h('b', {}, c.latency != null && mm.kind !== 'push' ? `${Math.round(c.latency)} мс` : ''))) : [h('li', { class: 'muted' }, 'Проверок ещё не было.')]));
+  if (!$('#detail').open) $('#detail').showModal();
+}
+$('#detail').addEventListener('click', e => { const b = e.target.closest('button[data-range]'); if (b && detailId) openDetail(detailId, b.dataset.range); });
+$('#detail').addEventListener('close', () => { detailId = null; const u = $$('.unit').find(x => x.dataset.id === selected); u?.focus({ preventScroll: true }); });
+function maintText(w) {
+  if (!w || w.mode === 'off') return 'нет';
+  if (w.mode === 'once') return `${new Date(w.start_at).toLocaleString('ru-RU')} — ${new Date(w.end_at).toLocaleString('ru-RU')}`;
+  const names = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
+  return `${(w.days ?? []).map(d => names[d] ?? '?').join(', ')} ${clip(w.start_time, 5)}–${clip(w.end_time, 5)} (${clip(w.timezone, 40)})`;
+}
+// SVG-график: линия среднего, полупрозрачная область максимума, пунктир порога. Только createElementNS.
+function chart(points, key, label, unit, warn, fixedMax) {
+  const W = 600, H = 110, pad = 4;
+  const vals = points.map(p => (typeof p[key] === 'number' && Number.isFinite(p[key]) ? p[key] : null));
+  const maxs = points.map(p => (typeof p[`${key}_max`] === 'number' && Number.isFinite(p[`${key}_max`]) ? p[`${key}_max`] : null));
+  const present = vals.filter(v => v !== null), peak = Math.max(...maxs.filter(v => v !== null), ...present, 1);
+  const top = fixedMax ?? Math.max(peak * 1.15, Number(warn) || 0);
+  const x = i => pad + (W - 2 * pad) * (points.length > 1 ? i / (points.length - 1) : 0);
+  const y = v => H - pad - (H - 2 * pad) * Math.min(1, Math.max(0, v / top));
+  const path = arr => { let d = '', pen = false; arr.forEach((v, i) => { if (v === null) { pen = false; return; } d += `${pen ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)}`; pen = true; }); return d; };
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', class: 'chart-svg', 'aria-hidden': 'true' });
+  for (const g of [0.25, 0.5, 0.75]) svg.append(s('line', { x1: 0, x2: W, y1: (H * g).toFixed(1), y2: (H * g).toFixed(1), class: 'grid' }));
+  if (Number(warn) > 0 && Number(warn) <= top) svg.append(s('line', { x1: 0, x2: W, y1: y(Number(warn)).toFixed(1), y2: y(Number(warn)).toFixed(1), class: 'warnline' }));
+  const tone = level(present.at(-1) ?? null, key === 'latency' ? Infinity : warn);
+  svg.append(s('path', { d: path(maxs), class: 'max' }), s('path', { d: path(vals), class: `avg ${tone}` }));
+  // Одиночные точки (соседи пустые) линией не видны — рисуем засечку
+  vals.forEach((v, i) => { if (v !== null && vals[i - 1] == null && vals[i + 1] == null) svg.append(s('rect', { x: (x(i) - 2).toFixed(1), y: (y(v) - 2).toFixed(1), width: 4, height: 4, class: `dot ${tone}` })); });
+  const last = present.at(-1), avg = present.length ? present.reduce((a, b) => a + b, 0) / present.length : null;
+  const f = v => v === null || v === undefined ? '—' : `${Math.round(v)}${unit === '%' ? '%' : ` ${unit}`}`;
+  return h('figure', { class: 'chart' }, h('figcaption', {}, h('b', {}, label), h('span', {}, `сейчас ${f(last)} · среднее ${f(avg)} · пик ${f(peak === 1 && !present.length ? null : peak)}`)), svg);
+}
+function demoDetail(m, range) {
+  const n = { '1h': 60, '24h': 144, '7d': 168 }[range], step = { '1h': 60000, '24h': 600000, '7d': 3600000 }[range], now = Date.now(), mt = m.result?.metrics ?? {};
+  const wave = (base, i, amp) => base === undefined ? null : Math.max(0, Math.min(100, base + Math.sin(i / 6) * amp + Math.sin(i * 1.7) * amp / 3));
+  const points = Array.from({ length: n }, (_, i) => ({ ts: now - (n - i) * step, cpu: wave(mt.cpu, i, 12), cpu_max: wave(mt.cpu, i, 12) === null ? null : Math.min(100, wave(mt.cpu, i, 12) + 8), ram: wave(mt.ram, i, 4), ram_max: null, disk: wave(mt.disk, i, 0.5), disk_max: null, latency: m.kind === 'push' ? null : (m.result?.latency ?? 80) * (1 + Math.sin(i / 5) * 0.3), latency_max: null }));
+  const checks = Array.from({ length: 15 }, (_, i) => ({ ts: now - i * 30000, status: i < 2 ? m.status : 'up', detail: i < 2 ? m.result?.detail : 'OK', latency: m.result?.latency }));
+  return { monitor: m, series: { points }, checks };
+}
+
+// ── Техработы ───────────────────────────────────────
+let maintId = null;
+const localInput = ts => { const d = new Date(ts - new Date(ts).getTimezoneOffset() * 60000); return d.toISOString().slice(0, 16); };
+function syncMaint() { const mode = $$('#maint-form [name=mode]').find(r => r.checked)?.value; $('#m-once').hidden = mode !== 'once'; $('#m-weekly').hidden = mode !== 'weekly'; }
+function openMaint(m) {
+  if (demo) return toast('Это демо: техработы недоступны.');
+  const f = $('#maint-form'), w = m.maintenance ?? { mode: 'off' }; f.reset(); maintId = m.id;
+  $$('#maint-form [name=mode]').forEach(r => { r.checked = r.value === (w.mode ?? 'off'); });
+  const now = Date.now();
+  f.elements.start_at.value = localInput(w.mode === 'once' ? w.start_at : now); f.elements.end_at.value = localInput(w.mode === 'once' ? w.end_at : now + 3600000);
+  f.elements.timezone.value = w.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
+  if (w.mode === 'weekly') { f.elements.start_time.value = w.start_time; f.elements.end_time.value = w.end_time; $$('#maint-form [name=days]').forEach(c => { c.checked = w.days.includes(Number(c.value)); }); }
+  $('#maint-title').textContent = `Техработы · ${clip(m.name, 40)}`; $('#maint-error').textContent = ''; syncMaint(); $('#maint').showModal();
+}
+$('#maint-form').addEventListener('change', e => { if (e.target.name === 'mode') syncMaint(); });
+$('#maint-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = e.target, mode = $$('#maint-form [name=mode]').find(r => r.checked)?.value ?? 'off';
+  let maintenance = { mode: 'off' };
+  if (mode === 'once') maintenance = { mode, start_at: new Date(f.elements.start_at.value).getTime(), end_at: new Date(f.elements.end_at.value).getTime() };
+  if (mode === 'weekly') maintenance = { mode, days: $$('#maint-form [name=days]').filter(c => c.checked).map(c => Number(c.value)), start_time: f.elements.start_time.value, end_time: f.elements.end_time.value, timezone: f.elements.timezone.value };
+  if (!isId(maintId)) return;
+  try { await api(`/api/monitors/${maintId}`, { method: 'PUT', body: JSON.stringify({ maintenance }) }); $('#maint').close(); toast('Техработы сохранены'); await load(); if ($('#detail').open) openDetail(maintId); }
+  catch (err) { if (err instanceof AuthError) { $('#maint').close(); showLogin(); } else $('#maint-error').textContent = err.message; }
+});
+
+// ── Тревога: звук и мигание вкладки при новом сбое ──
+let sound = false, audio = null, seen = null, blinkTimer = null;
+const baseTitle = document.title;
+try { sound = localStorage.getItem('pulsewatch.deck.sound') === 'true'; } catch { /* приватный режим */ }
+function setSound(on, test = true) {
+  sound = on;
+  try { localStorage.setItem('pulsewatch.deck.sound', String(on)); } catch { /* нет хранилища */ }
+  // AudioContext можно запустить только после жеста пользователя — это и есть клик/клавиша
+  if (on) { try { audio ??= new AudioContext(); audio.resume(); if (test) setTimeout(beep, 50); } catch { /* без звука */ } }
+  $('#sound').textContent = on ? 'Звук: вкл' : 'Звук: выкл'; $('#sound').setAttribute('aria-pressed', String(on));
+}
+function beep() {
+  if (!sound || !audio || audio.state !== 'running') return;
+  // Два коротких тона, как сигнал «база атакована»
+  [0, 0.18].forEach((t, i) => { const o = audio.createOscillator(), g = audio.createGain(); o.type = 'square'; o.frequency.value = i ? 520 : 780; o.connect(g); g.connect(audio.destination); g.gain.setValueAtTime(0.06, audio.currentTime + t); g.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + t + 0.15); o.start(audio.currentTime + t); o.stop(audio.currentTime + t + 0.16); });
+}
+function blink(text) {
+  stopBlink(); let on = false;
+  blinkTimer = setInterval(() => { on = !on; document.title = on ? `⚠ ${text}` : baseTitle; }, 900);
+}
+function stopBlink() { if (blinkTimer) { clearInterval(blinkTimer); blinkTimer = null; document.title = baseTitle; } }
+function alarmOnNew(incidents) {
+  const open = incidents.filter(i => !i.ended_at);
+  const keyOf = i => `${i.id}:${i.severity}`;
+  if (seen) {
+    const fresh = open.filter(i => !seen.has(keyOf(i)));
+    if (fresh.length) { beep(); blink(`${clip(fresh[0].name, 30)}: ${fresh[0].severity === 'down' ? 'упал' : 'внимание'}`); }
+  }
+  seen = new Set(open.map(keyOf)); // первая загрузка — только запоминаем, без тревоги
+}
+$('#sound').addEventListener('click', () => setSound(!sound));
+window.addEventListener('focus', stopBlink);
+document.addEventListener('pointerdown', stopBlink);
+$('#sound').textContent = sound ? 'Звук: вкл' : 'Звук: выкл'; $('#sound').setAttribute('aria-pressed', String(sound));
+// После перезагрузки браузер не даёт звук без жеста: «разогреваем» AudioContext первым кликом по странице
+if (sound) document.addEventListener('pointerdown', e => { if (!e.target.closest('#sound') && sound) setSound(true, false); }, { once: true });
+
 // ── Командная палитра: «/» или Ctrl+K ───────────────
 function openPalette() { const d = $('#palette'); if (!d.open) { d.showModal(); $('#palette-input').value = ''; paletteList(''); $('#palette-input').focus(); } }
 function paletteList(q) {
@@ -297,21 +496,35 @@ function jump(id) {
   if (el) { el.scrollIntoView({ block: 'center', behavior: 'smooth' }); el.focus({ preventScroll: true }); el.classList.add('ping'); setTimeout(() => el.classList.remove('ping'), 1200); }
 }
 document.addEventListener('keydown', e => {
-  const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName) || $$('dialog').some(d => d.open);
-  if (!state || typing) return;
-  if (e.key === '/' || (e.key.toLowerCase() === 'k' && (e.ctrlKey || e.metaKey))) { e.preventDefault(); openPalette(); }
+  const anyDialog = $$('dialog').some(d => d.open);
+  const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName);
+  stopBlink();
+  if (!state || typing || anyDialog || e.altKey) return;
+  if (e.key === '/' || (e.key.toLowerCase() === 'k' && (e.ctrlKey || e.metaKey))) { e.preventDefault(); return openPalette(); }
+  if (e.ctrlKey || e.metaKey) return;
+  const m = state.monitors.find(x => x.id === selected);
+  const keys = {
+    j: () => move(1), k: () => move(-1),
+    Enter: () => m && openDetail(m.id),
+    a: () => m && ackFor(m), c: () => m && checkHost(m), e: () => m && openEdit(m), p: () => m && togglePause(m), m: () => m && openMaint(m),
+    n: openAdd, s: () => setSound(!sound), '?': () => $('#help').showModal()
+  };
+  // Стрелки — только когда фокус уже на карточке, чтобы не ломать прокрутку страницы
+  if (document.activeElement?.classList.contains('unit') && ['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft'].includes(e.key)) { e.preventDefault(); return move(['ArrowDown', 'ArrowRight'].includes(e.key) ? 1 : -1); }
+  if (/^[1-7]$/.test(e.key)) { e.preventDefault(); return setFilter(GROUPS[Number(e.key) - 1]); }
+  if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
 });
 $('#open-palette').addEventListener('click', () => state && openPalette());
 $('#palette-input').addEventListener('input', e => paletteList(e.target.value));
 $('#palette-input').addEventListener('keydown', e => { if (e.key === 'Enter') { const first = $('#palette-list li'); if (first) jump(first.dataset.id); } });
 $('#palette-list').addEventListener('click', e => { const li = e.target.closest('li'); if (li) jump(li.dataset.id); });
 $('#palette').addEventListener('click', e => { if (e.target === e.currentTarget) e.currentTarget.close(); });
-document.querySelector('.filters').addEventListener('click', e => {
-  const b = e.target.closest('button[data-filter]'); if (!b || !state) return;
-  filter = b.dataset.filter;
-  $$('.filters button').forEach(x => x.setAttribute('aria-pressed', String(x === b)));
+function setFilter(next) {
+  filter = next;
+  $$('.filters button').forEach(x => x.setAttribute('aria-pressed', String(x.dataset.filter === next)));
   render();
-});
+}
+document.querySelector('.filters').addEventListener('click', e => { const b = e.target.closest('button[data-filter]'); if (b && state) setFilter(b.dataset.filter); });
 setInterval(() => { $('#clock').textContent = new Date().toLocaleTimeString('ru-RU'); }, 1000);
 setInterval(() => { if (!demo && !document.hidden && !$('#login').open) load(); }, 5000);
 
@@ -319,7 +532,7 @@ setInterval(() => { if (!demo && !document.hidden && !$('#login').open) load(); 
 function demoData() {
   const now = Date.now();
   const hist = (badFrom, kind = 'down') => Array.from({ length: 36 }, (_, i) => ({ status: badFrom !== null && i >= badFrom ? kind : 'up' }));
-  const mk = (name, kind, target, status, latency, detail, metrics, extra = {}) => ({ id: name, name, kind, target, status, enabled: true, result: { latency, detail, metrics }, uptime: 100, history: hist(null), cpu_warn: 90, ram_warn: 90, disk_warn: 90, last_push: kind === 'push' ? now - 12000 : null, ...extra });
+  const mk = (name, kind, target, status, latency, detail, metrics, extra = {}) => ({ id: name, name, kind, target, status, enabled: true, result: { latency, detail, metrics }, uptime: 100, history: hist(null), cpu_warn: 90, ram_warn: 90, disk_warn: 90, latency_warn_ms: 800, interval_seconds: 30, failure_threshold: 2, environment: /win-desk|dev/.test(name) ? 'dev' : 'prod', maintenance: { mode: 'off' }, last_push: kind === 'push' ? now - 12000 : null, ...extra });
   const svc = (...list) => list.map(([name, status]) => ({ name, status }));
   return {
     now,

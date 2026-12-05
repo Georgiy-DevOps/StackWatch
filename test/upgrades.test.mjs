@@ -194,7 +194,9 @@ test('authenticated v2 API serves live detail, guards health key, and queues Tel
   assert.equal((await health.json()).service,'pulsewatch');
   const created=await (await call('/api/monitors',{method:'POST',body:JSON.stringify({name:'Local',target:app.origin})})).json();
   const detail=await (await call(`/api/monitors/${created.id}/detail?range=7d`)).json();
-  assert.equal(detail.series.points.length,168);assert.equal(detail.monitor.name,'Local');
+  assert.equal(detail.series.points.length,168);
+  const hour=await (await call(`/api/monitors/${created.id}/detail?range=1h`)).json();assert.equal(hour.series.points.length,60);assert.equal(hour.series.step_ms,60000);
+  assert.equal((await call(`/api/monitors/${created.id}/detail?range=30d`)).status,400);assert.equal(detail.monitor.name,'Local');
   const save=await call('/api/notifications',{method:'PUT',body:JSON.stringify({enabled:true,chat_id:'123',token:'12345:fakeTokenForAPITest'})});assert.equal(save.status,200);
   assert.ok(!(await save.text()).includes('fakeTokenForAPITest'));
   assert.equal((await call('/api/notifications/test',{method:'POST'})).status,202);await app.engine.deliver();

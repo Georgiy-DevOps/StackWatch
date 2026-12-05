@@ -19,6 +19,7 @@
     </div>
     <div class="threat" id="threat" aria-live="polite"><span class="threat-label">Уровень угрозы</span><span class="threat-pips" id="threat-pips" aria-hidden="true"></span><strong id="threat-text">—</strong></div>
     <div class="hud-actions">
+      <button class="ghost" id="sound" type="button" aria-pressed="false" title="Звук и мигание вкладки при новом сбое">Звук: выкл</button>
       <button class="cmd" id="open-palette" type="button" aria-keyshortcuts="Control+K /"><span>Поиск хостов</span><kbd>/</kbd></button>
       <a class="ghost" href="/classic" title="Классический интерфейс">Классика</a>
       <button class="ghost" id="logout" type="button" hidden>Выйти</button>
@@ -38,6 +39,9 @@
         <div class="filters" role="group" aria-label="Фильтр">
           <button type="button" data-filter="all" aria-pressed="true">Все</button>
           <button type="button" data-filter="attention" aria-pressed="false">Требуют внимания</button>
+          <button type="button" data-filter="prod" aria-pressed="false">Prod</button>
+          <button type="button" data-filter="staging" aria-pressed="false">Staging</button>
+          <button type="button" data-filter="dev" aria-pressed="false">Dev</button>
           <button type="button" data-filter="linux" aria-pressed="false">Linux</button>
           <button type="button" data-filter="windows" aria-pressed="false">Windows</button>
         </div>
@@ -61,7 +65,7 @@
     </aside>
   </main>
 
-  <footer class="statusline"><span id="engine">Подключение…</span><span id="clock"></span></footer>
+  <footer class="statusline"><span id="engine">Подключение…</span><span class="keys"><kbd>j</kbd><kbd>k</kbd> выбор · <kbd>Enter</kbd> детали · <kbd>1</kbd>–<kbd>7</kbd> группы · <kbd>?</kbd> все клавиши</span><span id="clock"></span></footer>
 
   <!-- Вход: ключ доступа уходит только POST-запросом на /api/login, cookie HttpOnly + SameSite=Strict -->
   <dialog id="login" aria-labelledby="login-title">
@@ -91,8 +95,20 @@
         <label>Интервал, с<input name="interval_seconds" type="number" min="10" max="3600" value="30"></label>
         <label>Ошибок до тревоги<input name="failure_threshold" type="number" min="1" max="10" value="2"></label>
       </div>
+      <details class="more"><summary>Пороги и таймауты</summary>
+        <div class="grid2">
+          <label>CPU, %<input name="cpu_warn" type="number" min="1" max="100" value="90"></label>
+          <label>RAM, %<input name="ram_warn" type="number" min="1" max="100" value="90"></label>
+          <label>Диск, %<input name="disk_warn" type="number" min="1" max="100" value="90"></label>
+          <label>Таймаут, мс<input name="timeout_ms" type="number" min="500" max="30000" value="5000"></label>
+          <label id="f-latency">Задержка, мс<input name="latency_warn_ms" type="number" min="50" max="30000" value="800"></label>
+          <label id="f-status">HTTP-код<input name="expected_status" type="number" min="100" max="599" value="200"></label>
+          <label>Успехов до восстановления<input name="recovery_threshold" type="number" min="1" max="10" value="2"></label>
+          <label>Напоминание, мин (0 — нет)<input name="repeat_minutes" type="number" min="0" max="1440" value="30"></label>
+        </div>
+      </details>
       <p class="form-error" id="add-error" role="alert"></p>
-      <div class="form-actions"><button type="button" class="btn" data-close="add">Отмена</button><button class="btn primary" type="submit">Добавить</button></div>
+      <div class="form-actions"><button type="button" class="btn" data-close="add">Отмена</button><button class="btn primary" type="submit" id="add-submit">Добавить</button></div>
     </form>
   </dialog>
 
@@ -115,6 +131,60 @@
       <h2 id="confirm-title">Подтвердите</h2>
       <p id="confirm-text"></p>
       <div class="form-actions"><button type="button" class="btn" data-close="confirm">Отмена</button><button type="button" class="btn danger" id="confirm-ok">Да</button></div>
+    </div>
+  </dialog>
+
+  <!-- Окно хоста: графики, проверки, службы, действия -->
+  <dialog id="detail" class="wide-dialog" aria-labelledby="detail-title">
+    <div class="form">
+      <div class="dialog-head"><div><span class="eyebrow" id="detail-kind"></span><h2 id="detail-title"></h2><small class="sub" id="detail-sub"></small></div><button type="button" class="x" data-close="detail" aria-label="Закрыть">×</button></div>
+      <div class="detail-actions" id="detail-actions"></div>
+      <div class="ranges" role="group" aria-label="Период"><button type="button" data-range="1h" aria-pressed="true">1 ч</button><button type="button" data-range="24h" aria-pressed="false">24 ч</button><button type="button" data-range="7d" aria-pressed="false">7 дн.</button></div>
+      <div class="charts" id="detail-charts"></div>
+      <div class="detail-cols"><section><h3>Хост</h3><ul class="kv" id="detail-meta"></ul></section><section><h3>Последние проверки</h3><ol class="checks" id="detail-checks"></ol></section></div>
+    </div>
+  </dialog>
+
+  <dialog id="maint" aria-labelledby="maint-title">
+    <form id="maint-form" class="form" novalidate>
+      <div class="dialog-head"><h2 id="maint-title">Техработы</h2><button type="button" class="x" data-close="maint" aria-label="Закрыть">×</button></div>
+      <p class="hint">Во время техработ сбои не создают инцидентов и уведомлений.</p>
+      <div class="kinds three" role="radiogroup" aria-label="Режим">
+        <label><input type="radio" name="mode" value="off" checked><span><b>Выкл</b><small>обычный режим</small></span></label>
+        <label><input type="radio" name="mode" value="once"><span><b>Разово</b><small>окно до 31 дня</small></span></label>
+        <label><input type="radio" name="mode" value="weekly"><span><b>Еженедельно</b><small>по дням недели</small></span></label>
+      </div>
+      <div class="grid2" id="m-once" hidden>
+        <label>Начало<input name="start_at" type="datetime-local"></label>
+        <label>Конец<input name="end_at" type="datetime-local"></label>
+      </div>
+      <div id="m-weekly" hidden>
+        <div class="days" role="group" aria-label="Дни недели">
+          <label><input type="checkbox" name="days" value="1"><span>Пн</span></label><label><input type="checkbox" name="days" value="2"><span>Вт</span></label><label><input type="checkbox" name="days" value="3"><span>Ср</span></label><label><input type="checkbox" name="days" value="4"><span>Чт</span></label><label><input type="checkbox" name="days" value="5"><span>Пт</span></label><label><input type="checkbox" name="days" value="6"><span>Сб</span></label><label><input type="checkbox" name="days" value="0"><span>Вс</span></label>
+        </div>
+        <div class="grid2"><label>С<input name="start_time" type="time" value="03:00"></label><label>До<input name="end_time" type="time" value="04:00"></label><label class="wide">Часовой пояс<input name="timezone" maxlength="64"></label></div>
+      </div>
+      <p class="form-error" id="maint-error" role="alert"></p>
+      <div class="form-actions"><button type="button" class="btn" data-close="maint">Отмена</button><button class="btn primary" type="submit">Сохранить</button></div>
+    </form>
+  </dialog>
+
+  <dialog id="help" aria-labelledby="help-title">
+    <div class="form">
+      <div class="dialog-head"><h2 id="help-title">Горячие клавиши</h2><button type="button" class="x" data-close="help" aria-label="Закрыть">×</button></div>
+      <ul class="kv hotkeys">
+        <li><span><kbd>j</kbd> / <kbd>k</kbd> или стрелки</span><b>следующий / предыдущий хост</b></li>
+        <li><span><kbd>Enter</kbd></span><b>окно хоста</b></li>
+        <li><span><kbd>a</kbd></span><b>принять инцидент выбранного хоста</b></li>
+        <li><span><kbd>c</kbd></span><b>проверить сейчас</b></li>
+        <li><span><kbd>e</kbd></span><b>редактировать</b></li>
+        <li><span><kbd>p</kbd></span><b>пауза / запуск</b></li>
+        <li><span><kbd>m</kbd></span><b>техработы</b></li>
+        <li><span><kbd>1</kbd>–<kbd>7</kbd></span><b>группы: все, внимание, prod, staging, dev, Linux, Windows</b></li>
+        <li><span><kbd>/</kbd> или <kbd>Ctrl</kbd>+<kbd>K</kbd></span><b>поиск</b></li>
+        <li><span><kbd>n</kbd></span><b>новый хост</b></li>
+        <li><span><kbd>s</kbd></span><b>звук вкл/выкл</b></li>
+      </ul>
     </div>
   </dialog>
 
