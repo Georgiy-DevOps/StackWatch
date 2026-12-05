@@ -1,0 +1,10 @@
+# Режим «за существующим nginx»: когда 80/443 на хосте уже занимает другой веб-сервер.
+# Caddy не запускается, приложение публикуется ТОЛЬКО на loopback — снаружи его видит лишь nginx.
+#   docker compose --env-file .env.production -f compose.production.yaml -f compose.nginx.yaml up -d
+services:
+  pulsewatch:
+    ports:
+      - "127.0.0.1:4310:4310"
+  gateway:
+    # профиль, который никто не включает = сервис выключен
+    profiles: ["caddy"]
