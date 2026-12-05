@@ -86,7 +86,7 @@ export async function createApp(options = {}) {
     return true;
   };
   const assets = new Map([
-    ['/', ['public/index.html', 'text/html; charset=utf-8']], ['/app.js', ['public/app.js', 'text/javascript; charset=utf-8']],
+    ['/', ['public/next/index.html', 'text/html; charset=utf-8']], ['/classic', ['public/index.html', 'text/html; charset=utf-8']], ['/app.js', ['public/app.js', 'text/javascript; charset=utf-8']],
     ['/style.css', ['public/style.css', 'text/css; charset=utf-8']], ['/favicon.svg', ['public/favicon.svg', 'image/svg+xml']],
     ['/upgrade.js', ['public/upgrade.js', 'text/javascript; charset=utf-8']], ['/upgrade.css', ['public/upgrade.css', 'text/css; charset=utf-8']], ['/guide.html', ['public/guide.html', 'text/html; charset=utf-8']],
     // Агент и установщики раздаются самим сервером по его TLS: хосту не нужен доступ к GitHub.
@@ -95,7 +95,7 @@ export async function createApp(options = {}) {
     ['/install/linux.sh', ['deploy/agent/install-linux.sh', 'text/x-shellscript; charset=utf-8']],
     ['/install/windows.ps1', ['deploy/agent/install-windows.ps1', 'text/plain; charset=utf-8']],
     // Интерфейс Command Deck
-    ['/next', ['public/next/index.html', 'text/html; charset=utf-8']], ['/next/app.js', ['public/next/app.js', 'text/javascript; charset=utf-8']], ['/next/style.css', ['public/next/style.css', 'text/css; charset=utf-8']]
+    ['/next/app.js', ['public/next/app.js', 'text/javascript; charset=utf-8']], ['/next/style.css', ['public/next/style.css', 'text/css; charset=utf-8']]
   ]);
   // /next не использует inline-стили и innerHTML: строгая CSP + Trusted Types как защита от XSS через данные агентов.
   const strictCsp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
@@ -205,9 +205,11 @@ export async function createApp(options = {}) {
         if (ack && method === 'POST') { store.acknowledge(ack[1]); return json(res, 200, { ok: true }); }
         throw new InputError('Не найдено.', 404);
       }
+      // Старый адрес Command Deck: постоянный редирект на главную (путь фиксирован — не open redirect)
+      if (url.pathname === '/next' && ['GET', 'HEAD'].includes(method)) { res.writeHead(301, { Location: '/' }); return res.end(); }
       const asset = assets.get(url.pathname);
       if (!asset || !['GET', 'HEAD'].includes(method)) throw new InputError('Не найдено.', 404);
-      if (url.pathname === '/next' || url.pathname.startsWith('/next/')) res.setHeader('Content-Security-Policy', strictCsp);
+      if (url.pathname === '/' || url.pathname.startsWith('/next/')) res.setHeader('Content-Security-Policy', strictCsp);
       // Пути фиксированы в карте assets — пользовательский ввод в путь файла не попадает (нет path traversal)
       const content = readFileSync(path.join(root, ...asset[0].split('/')));
       res.writeHead(200, { 'Content-Type': asset[1], 'Content-Length': content.length });
