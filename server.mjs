@@ -9,6 +9,7 @@ import { InputError, validateMonitor } from './lib/probe.mjs';
 import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
+import { GateTokens, gateHosts } from './lib/gate.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -57,6 +58,7 @@ export async function createApp(options = {}) {
   if (healthToken.length < 24) throw Error('HEALTH_TOKEN must contain at least 24 characters.');
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
+  const gateTokens = new GateTokens(store);
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
   const startedAt = Date.now();
   let origin;
@@ -132,6 +134,13 @@ export async function createApp(options = {}) {
         if (m.enabled) store.record(m, resultFromMetrics(m, metrics), Date.now(), engine.channels(m));
         return json(res, 202, { ok: true, interval_seconds: m.interval_seconds });
       }
+      // Gate (десктоп-клиент): свой Bearer-токен gate:read, без cookie. Только чтение,
+      // поэтому CORS не нужен и не включается: браузерные страницы ответ не прочитают.
+      if (url.pathname === '/api/gate/hosts') {
+        if (method !== 'GET') throw new InputError('Только GET.', 405);
+        if (!gateTokens.verify(req.headers.authorization)) throw new InputError('Неверный токен Gate.', 401);
+        return json(res, 200, gateHosts(store.snapshot()));
+      }
       if (!['GET', 'HEAD'].includes(method) && req.headers.origin !== origin) throw new InputError('Запрос разрешён только из этой панели.', 403);
       if (url.pathname === '/healthz' && method === 'GET') {
         if (!equal(req.headers.authorization ?? '', `Bearer ${healthToken}`)) throw new InputError('Требуется ключ наблюдателя.', 401);
@@ -185,6 +194,11 @@ export async function createApp(options = {}) {
           if (Date.now() - (backups.status().last_attempt ?? 0) < 30000 && !backups.active) throw new InputError('Повторная копия доступна через 30 секунд.', 429);
           return json(res, 200, await backups.create());
         }
+        // Управление токенами Gate — только из админской сессии
+        if (url.pathname === '/api/gate/tokens' && method === 'GET') return json(res, 200, gateTokens.list());
+        if (url.pathname === '/api/gate/tokens' && method === 'POST') { const b = await body(req); return json(res, 201, gateTokens.create(b?.name)); }
+        const gateToken = url.pathname.match(/^\/api\/gate\/tokens\/([a-f\d-]{36})$/);
+        if (gateToken && method === 'DELETE') { gateTokens.revoke(gateToken[1]); return json(res, 200, { ok: true }); }
         if (url.pathname === '/api/watchdog/key' && method === 'GET') return json(res, 200, { token: healthToken });
         if (url.pathname === '/api/monitors' && method === 'POST') {
           const config = validateMonitor(await body(req));
