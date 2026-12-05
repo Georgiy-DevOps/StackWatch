@@ -198,7 +198,7 @@ dialog::backdrop { background: rgba(3, 5, 8, .72); backdrop-filter: blur(2px); }
 .form input:focus, .form select:focus { outline: none; border-color: var(--info); }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .grid2 .wide { grid-column: 1 / -1; }
-.kinds { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.kinds { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 6px; }
 .kinds label { display: block; cursor: pointer; position: relative; }
 .kinds input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
 .kinds span { display: grid; gap: 2px; height: 100%; padding: 8px; border: 1px solid var(--line2); }
@@ -295,6 +295,27 @@ details.more summary { cursor: pointer; color: var(--muted); font-size: 12px; ma
 #security li.host-sec b { color: var(--crit); }
 #security li .ack { margin: 2px 0 0 auto; background: none; border: 1px solid var(--line2); color: var(--text); font: 10px var(--mono); padding: 2px 6px; cursor: pointer; }
 @media (max-width: 720px) { .tl-row { grid-template-columns: 90px 1fr; } .tl-axis { margin-left: 100px; } }
+
+/* ── P2: игровые серверы, TV-режим ──────────────────── */
+.os.game { color: #c792ff; border-color: rgba(199, 146, 255, .45); }
+.game-list li { cursor: pointer; }
+.game-list li:hover, .game-list li:focus-visible { background: rgba(255, 255, 255, .03); }
+.players { display: grid; gap: 3px; justify-items: end; }
+.slots { display: block; width: 54px; height: 4px; background: var(--line); }
+.slots i { display: block; height: 100%; width: var(--v); background: #c792ff; }
+.cell { color: rgba(0, 0, 0, .65); }
+/* TV: без кнопок и фильтров, крупнее шрифт и карточки — как спектаторский HUD */
+body.tv .toolbar, body.tv .filters, body.tv .unit-actions, body.tv .banner, body.tv .cmd, body.tv .statusline .keys, body.tv #sound, body.tv .ghost:not(#tv), body.tv .feed-list .ack, body.tv #security .ack { display: none !important; }
+body.tv { font-size: 16px; }
+body.tv .unit-grid { grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 18px; }
+body.tv .unit-id strong { font-size: 18px; }
+body.tv .state { font-size: 13px; }
+body.tv .gauge { width: 80px; height: 80px; } body.tv .gauges { grid-template-columns: 80px 80px 1fr; }
+body.tv .gauge b { font-size: 19px; }
+body.tv .fleet-readout strong { font-size: 30px; }
+body.tv .deck { grid-template-columns: minmax(0, 1fr) 420px; }
+body.tv .unit { cursor: default; }
+#tv[aria-pressed="true"] { color: var(--ok); }
 
 @keyframes blink { 50% { opacity: .35; } }
 @keyframes ping { 0% { box-shadow: 0 0 0 0 var(--info); } 100% { box-shadow: 0 0 0 18px transparent; } }
