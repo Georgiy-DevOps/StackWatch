@@ -62,12 +62,18 @@ systemctl enable --now docker >/dev/null
 # Помните: опубликованные Docker-порты обходят ufw. Поэтому в compose наружу публикуются только 80/443 (Caddy),
 # а приложение слушает внутри сети Docker. ufw — второй слой для всего остального.
 echo '== Firewall'
-ufw default deny incoming >/dev/null
-ufw default allow outgoing >/dev/null
-ufw limit "$ssh_port/tcp" comment 'ssh' >/dev/null
-ufw allow 80/tcp comment 'acme + redirect' >/dev/null
-ufw allow 443/tcp comment 'https' >/dev/null
-ufw --force enable >/dev/null
+if ufw status | grep -q '^Status: active'; then
+  # На общем хосте ufw уже настроен под другие проекты: только добавляем свои правила, политику не трогаем
+  ufw allow 80/tcp comment 'http' >/dev/null
+  ufw allow 443/tcp comment 'https' >/dev/null
+else
+  ufw default deny incoming >/dev/null
+  ufw default allow outgoing >/dev/null
+  ufw limit "$ssh_port/tcp" comment 'ssh' >/dev/null
+  ufw allow 80/tcp comment 'acme + redirect' >/dev/null
+  ufw allow 443/tcp comment 'https' >/dev/null
+  ufw --force enable >/dev/null
+fi
 
 # --- 3. Security-обновления ---
 dpkg-reconfigure -f noninteractive unattended-upgrades >/dev/null 2>&1 || true
@@ -98,6 +104,12 @@ else
   fi
 fi
 cd "$dir"
+# 80/443 уже занимает другой веб-сервер (не наш Caddy)? Тогда встаём за него, а не воюем за порты.
+if ss -Htlnp '( sport = :80 or sport = :443 )' | grep -q nginx; then
+  echo '== Порты 80/443 заняты nginx — режим «за существующим nginx»'
+  docker compose --env-file .env.production -f compose.production.yaml -f compose.nginx.yaml build
+  exec bash "$dir/deploy/nginx-proxy.sh" --domain "$domain"
+fi
 docker compose --env-file .env.production -f compose.production.yaml up -d --build --remove-orphans
 
 echo '== Ожидание TLS-сертификата и готовности'
