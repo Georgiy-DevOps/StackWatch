@@ -62,8 +62,12 @@ export async function createApp(options = {}) {
   const assets = new Map([
     ['/', ['index.html', 'text/html; charset=utf-8']], ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
     ['/style.css', ['style.css', 'text/css; charset=utf-8']], ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
-    ['/upgrade.js', ['upgrade.js', 'text/javascript; charset=utf-8']], ['/upgrade.css', ['upgrade.css', 'text/css; charset=utf-8']], ['/guide.html', ['guide.html', 'text/html; charset=utf-8']]
+    ['/upgrade.js', ['upgrade.js', 'text/javascript; charset=utf-8']], ['/upgrade.css', ['upgrade.css', 'text/css; charset=utf-8']], ['/guide.html', ['guide.html', 'text/html; charset=utf-8']],
+    // Экспериментальный интерфейс Command Deck (только чтение)
+    ['/next', ['next/index.html', 'text/html; charset=utf-8']], ['/next/app.js', ['next/app.js', 'text/javascript; charset=utf-8']], ['/next/style.css', ['next/style.css', 'text/css; charset=utf-8']]
   ]);
+  // /next не использует inline-стили и innerHTML: строгая CSP + Trusted Types как защита от XSS через данные агентов.
+  const strictCsp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -143,6 +147,7 @@ export async function createApp(options = {}) {
       }
       const asset = assets.get(url.pathname);
       if (!asset || !['GET', 'HEAD'].includes(method)) throw new InputError('Не найдено.', 404);
+      if (url.pathname === '/next' || url.pathname.startsWith('/next/')) res.setHeader('Content-Security-Policy', strictCsp);
       const content = readFileSync(path.join(root, 'public', asset[0]));
       res.writeHead(200, { 'Content-Type': asset[1], 'Content-Length': content.length });
       res.end(method === 'HEAD' ? undefined : content);
