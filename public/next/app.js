@@ -333,6 +333,13 @@ function syncKind() {
 }
 $('#add-form').addEventListener('change', e => { if (e.target.name === 'kind') syncKind(); });
 let editingId = null;
+function forecastText(f) {
+  const n = v => Number.isFinite(Number(v)) ? Number(v) : null;
+  if (f.trend === 'stable') return `${n(f.used) ?? '—'}% · стабильно`;
+  if (f.trend !== 'growing' || n(f.eta_full_hours) === null) return `${n(f.used) ?? '—'}% · мало данных для прогноза`;
+  const hrs = n(f.eta_full_hours), eta = hrs < 1 ? 'меньше часа' : hrs < 48 ? `~${Math.round(hrs)} ч` : `~${Math.round(hrs / 24)} дн`;
+  return `${n(f.used)}% · +${n(f.slope_per_hour)}%/ч · заполнится через ${eta}${n(f.r2) < 0.6 ? ' (тренд неустойчивый)' : ''}`;
+}
 // Список «Зависит от»: только существующие серверы, кроме самого себя. Значения — id из snapshot (проверены isId).
 function fillDepends(selfId = null, current = null) {
   const sel = $('#add-form').elements.depends_on; if (!sel) return;
@@ -495,11 +502,14 @@ async function openDetail(id, range = detailRange) {
     ['Загрузка', Number.isInteger(mt.uptime_seconds) ? ago(mt.uptime_seconds * 1000) : null], ['Последний пакет', mm.kind === 'push' ? (mm.last_push ? `${ago(Date.now() - mm.last_push)} назад` : 'ещё нет') : null],
     ['Интервал', `${Number(mm.interval_seconds) || '—'} с · тревога после ${Number(mm.failure_threshold) || '—'} ошибок`], ['Пороги', `CPU ${mm.cpu_warn}% · RAM ${mm.ram_warn}% · диск ${mm.disk_warn}%`],
     ['Техработы', maintText(mm.maintenance)],
+    // Прогноз заполнения: числа с сервера, в DOM — только textContent
+    ...(Array.isArray(mm.forecast) ? mm.forecast.slice(0, 8).map(f => [`Прогноз ${clip(f.mount, 30)}`, forecastText(f)]) : []),
     ...(mt.game ? [['Сервер', clip(mt.game.name, 80)], ['Игра', clip(mt.game.game, 64)], ['Карта', clip(mt.game.map, 64)], ['Игроки', `${mt.game.players}/${mt.game.max_players}${mt.game.bots ? ` (ботов ${mt.game.bots})` : ''}`], ['Пароль / VAC', `${mt.game.password ? 'да' : 'нет'} / ${mt.game.vac ? 'да' : 'нет'}`], ['Адрес', `${clip(mm.target, 60)}:${Number(mm.port)}`]] : []),
     ...(Array.isArray(mt.disks) ? mt.disks.slice(0, 32).map(d => [`Том ${clip(d.mount, 40)}`, `${pct(d.used) ?? '—'}%${typeof d.total_gb === 'number' ? ` из ${Math.round(d.total_gb)} ГБ` : ''}`]) : []),
     ...(Array.isArray(mt.services) ? mt.services.slice(0, 64).map(sv => [`Служба ${clip(sv.name, 40)}`, clip(sv.status ?? sv.state, 20)]) : [])
   ].filter(([, v]) => v !== null && v !== undefined && v !== '');
-  $('#detail-meta').replaceChildren(...meta.map(([k, v]) => h('li', { class: /^Служба/.test(k) ? (RUNNING.has(String(v).toLowerCase()) ? 'ok' : 'crit') : '' }, h('span', {}, k), h('b', {}, String(v)))));
+  const soon = new Set((mm.forecast ?? []).filter(f => f.trend === 'growing' && f.eta_full_hours <= 48).map(f => `Прогноз ${clip(f.mount, 30)}`));
+  $('#detail-meta').replaceChildren(...meta.map(([k, v]) => h('li', { class: /^Служба/.test(k) ? (RUNNING.has(String(v).toLowerCase()) ? 'ok' : 'crit') : soon.has(k) ? 'crit' : '' }, h('span', {}, k), h('b', {}, String(v)))));
   const checks = Array.isArray(detail.checks) ? detail.checks.slice(0, 15) : [];
   $('#detail-checks').replaceChildren(...(checks.length ? checks.map(c => h('li', { class: c.status === 'down' ? 'crit' : c.status === 'degraded' ? 'warn' : 'ok' },
     h('time', {}, new Date(c.ts).toLocaleTimeString('ru-RU')), h('span', {}, clip(c.detail, 80)), h('b', {}, c.latency != null && mm.kind !== 'push' ? `${Math.round(c.latency)} мс` : ''))) : [h('li', { class: 'muted' }, 'Проверок ещё не было.')]));
