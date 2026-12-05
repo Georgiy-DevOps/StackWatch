@@ -9,6 +9,7 @@ import { InputError, validateMonitor } from './lib/probe.mjs';
 import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
+import { StatusPage } from './lib/statuspage.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
@@ -63,6 +64,14 @@ export async function createApp(options = {}) {
   const startedAt = Date.now();
   let origin;
   const failures = new Map();
+  // Публичная статус-страница. STATUS_HOST (например status.example.com) — отдельное имя, на котором
+  // доступна ТОЛЬКО она: админка и API на этом имени отвечают 404 (изоляция на уровне маршрутизации).
+  const statusPage = new StatusPage(store);
+  const statusHost = String(options.statusHost ?? process.env.STATUS_HOST ?? '').toLowerCase();
+  if (statusHost && !/^(?=.{1,253}(:\d{1,5})?$)[a-z\d](?:[a-z\d.-]*[a-z\d])?(:\d{1,5})?$/.test(statusHost)) throw Error('STATUS_HOST must be a hostname (optionally with :port), without scheme or path.');
+  const statusAssets = new Map([
+    ['/status', ['public/status/index.html', 'text/html; charset=utf-8']], ['/status/app.js', ['public/status/app.js', 'text/javascript; charset=utf-8']], ['/status/style.css', ['public/status/style.css', 'text/css; charset=utf-8']]
+  ]);
   // TRUST_PROXY=1 только за своим обратным прокси (Caddy из compose.production.yaml):
   // иначе все клиенты видны с одного IP прокси, и чужие ошибки входа блокируют администратора.
   const trustProxy = ['1', 'true'].includes(String(options.trustProxy ?? process.env.TRUST_PROXY ?? '').toLowerCase());
@@ -109,9 +118,30 @@ export async function createApp(options = {}) {
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     try {
       // Only the configured hostname is accepted: protects local control APIs from DNS rebinding.
-      if (req.headers.host !== new URL(origin).host) throw new InputError('Недопустимый Host.', 403);
+      const onStatusHost = Boolean(statusHost) && String(req.headers.host ?? '').toLowerCase() === statusHost;
+      if (req.headers.host !== new URL(origin).host && !onStatusHost) throw new InputError('Недопустимый Host.', 403);
       const url = new URL(req.url, origin);
       const method = req.method;
+      // Статус-страница: публичная, только GET/HEAD, без cookie и сессий. На STATUS_HOST — единственное, что есть.
+      const statusPath = onStatusHost && url.pathname === '/' ? '/status' : url.pathname;
+      if (statusPath === '/status.json' || statusAssets.has(statusPath)) {
+        if (!['GET', 'HEAD'].includes(method)) throw new InputError('Только GET.', 405);
+        const data = statusPage.payload();
+        if (!data) throw new InputError('Не найдено.', 404);
+        res.setHeader('Content-Security-Policy', strictCsp);
+        if (statusPath === '/status.json') {
+          // Данные публичные и без учётных данных: CORS * позволяет встроить статус в сайт или лаунчер игры
+          res.setHeader('Cache-Control', 'public, max-age=15');
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          return json(res, 200, data);
+        }
+        const [file, type] = statusAssets.get(statusPath);
+        const content = readFileSync(path.join(root, ...file.split('/')));
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.writeHead(200, { 'Content-Type': type, 'Content-Length': content.length });
+        return res.end(method === 'HEAD' ? undefined : content);
+      }
+      if (onStatusHost) throw new InputError('Не найдено.', 404);
       // Приём от push-агентов. Идёт ДО проверки Origin и cookie: агент не браузер,
       // он аутентифицируется подписью HMAC своим персональным ключом (lib/ingest.mjs).
       const ingest = url.pathname.match(/^\/api\/ingest\/([a-f\d-]{36})$/);
@@ -199,6 +229,9 @@ export async function createApp(options = {}) {
         if (url.pathname === '/api/gate/tokens' && method === 'POST') { const b = await body(req); return json(res, 201, gateTokens.create(b?.name)); }
         const gateToken = url.pathname.match(/^\/api\/gate\/tokens\/([a-f\d-]{36})$/);
         if (gateToken && method === 'DELETE') { gateTokens.revoke(gateToken[1]); return json(res, 200, { ok: true }); }
+        // Настройки статус-страницы — из админки (по умолчанию только admin)
+        if (url.pathname === '/api/status-page' && method === 'GET') return json(res, 200, statusPage.config());
+        if (url.pathname === '/api/status-page' && method === 'PUT') return json(res, 200, statusPage.save(await body(req)));
         if (url.pathname === '/api/watchdog/key' && method === 'GET') return json(res, 200, { token: healthToken });
         if (url.pathname === '/api/monitors' && method === 'POST') {
           const config = validateMonitor(await body(req));
