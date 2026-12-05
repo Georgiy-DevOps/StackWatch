@@ -196,13 +196,18 @@ function history(list) {
 // Лента событий в стиле kill feed: самые свежие сверху, открытые можно принять.
 function feed() {
   const now = state.now ?? Date.now();
-  const list = (state.incidents ?? []).slice().sort((a, b) => b.started_at - a.started_at).slice(0, 12);
+  // Корреляция: связанные (parent_id) не засоряют ленту — у корня счётчик «+N связанных»
+  const all = state.incidents ?? [];
+  const kids = new Map();
+  for (const i of all) if (i.parent_id && !i.ended_at) kids.set(i.parent_id, (kids.get(i.parent_id) ?? 0) + 1);
+  const list = all.filter(i => !(i.parent_id && !i.ended_at)).sort((a, b) => b.started_at - a.started_at).slice(0, 12);
   if (!list.length) return [h('li', { class: 'empty' }, 'Тишина. Инцидентов нет.')];
   return list.map(i => {
     const open = !i.ended_at, kind = open ? (i.severity === 'down' ? 'crit' : 'warn') : 'ok';
     return h('li', { class: kind },
       h('time', {}, fmtTime(i.started_at)),
       h('div', {}, h('strong', {}, clip(i.name, 40)), ' ', h('span', { class: 'verb' }, open ? (i.severity === 'down' ? 'упал' : 'деградировал') : 'восстановлен'),
+        kids.get(i.id) ? h('span', { class: 'verb', title: all.filter(c => c.parent_id === i.id && !c.ended_at).map(c => clip(c.name, 40)).join(', ') }, ` · +${kids.get(i.id)} связанных`) : null,
         h('p', {}, clip(i.detail, 90)),
         open ? (i.acknowledged ? h('span', { class: 'acked' }, 'принят') : h('button', { type: 'button', class: 'ack', 'data-ack': i.id }, 'Принять')) : null),
       h('span', { class: 'dur' }, open ? ago(now - i.started_at) : ago(i.ended_at - i.started_at)));
@@ -328,7 +333,14 @@ function syncKind() {
 }
 $('#add-form').addEventListener('change', e => { if (e.target.name === 'kind') syncKind(); });
 let editingId = null;
-function openAdd() { if (demo) return toast('Это демо: войдите, чтобы добавлять хосты.'); editingId = null; $('#add-form').reset(); $$('#add-form [name=kind]').forEach(r => { r.disabled = false; }); $('#add-title').textContent = 'Новый хост'; $('#add-submit').textContent = 'Добавить'; $('#add-error').textContent = ''; syncKind(); $('#add').showModal(); }
+// Список «Зависит от»: только существующие серверы, кроме самого себя. Значения — id из snapshot (проверены isId).
+function fillDepends(selfId = null, current = null) {
+  const sel = $('#add-form').elements.depends_on; if (!sel) return;
+  const opts = (state.monitors ?? []).filter(x => x.id !== selfId && isId(x.id)).map(x => h('option', { value: x.id }, clip(x.name, 60)));
+  sel.replaceChildren(h('option', { value: '' }, '— нет —'), ...opts);
+  sel.value = current && opts.some(o => o.value === current) ? current : '';
+}
+function openAdd() { if (demo) return toast('Это демо: войдите, чтобы добавлять хосты.'); editingId = null; $('#add-form').reset(); fillDepends(); $$('#add-form [name=kind]').forEach(r => { r.disabled = false; }); $('#add-title').textContent = 'Новый хост'; $('#add-submit').textContent = 'Добавить'; $('#add-error').textContent = ''; syncKind(); $('#add').showModal(); }
 $('#add-host').addEventListener('click', openAdd);
 // Редактирование: тип проверки менять нельзя (у push-агента сломался бы ключ), секреты не подставляем.
 const EDIT_FIELDS = ['name', 'environment', 'target', 'port', 'interval_seconds', 'failure_threshold', 'cpu_warn', 'ram_warn', 'disk_warn', 'timeout_ms', 'latency_warn_ms', 'expected_status', 'recovery_threshold', 'repeat_minutes'];
@@ -336,6 +348,7 @@ function openEdit(m) {
   if (demo) return toast('Это демо: редактирование недоступно.');
   const f = $('#add-form'); f.reset(); editingId = m.id;
   $$('#add-form [name=kind]').forEach(r => { r.checked = r.value === m.kind; r.disabled = true; });
+  fillDepends(m.id, m.depends_on);
   for (const k of EDIT_FIELDS) if (f.elements[k] && m[k] !== null && m[k] !== undefined) f.elements[k].value = String(m[k]);
   $('#add-title').textContent = `Редактировать · ${clip(m.name, 40)}`; $('#add-submit').textContent = 'Сохранить'; $('#add-error').textContent = '';
   syncKind(); if (m.kind === 'agent') f.elements.agent_token.placeholder = 'оставьте пустым, чтобы не менять';
@@ -346,7 +359,7 @@ $('#add-form').addEventListener('submit', async e => {
   const f = new FormData(e.target), kind = f.get('kind');
   const num = k => Number(f.get(k));
   const payload = { name: f.get('name'), environment: f.get('environment'), target: f.get('target'), interval_seconds: num('interval_seconds'), failure_threshold: num('failure_threshold'),
-    cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes') };
+    cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes'), depends_on: f.get('depends_on') || null };
   if (!editingId) payload.kind = kind;
   if (kind === 'tcp' || kind === 'game') payload.port = num('port');
   if (kind === 'agent' && f.get('agent_token')) payload.agent_token = f.get('agent_token');
