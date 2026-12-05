@@ -80,10 +80,10 @@ if [[ -z "$node_bin" ]]; then
 fi
 
 # --- Код агента ---
-if [[ -n "$agent_file" ]]; then cp "$agent_file" "$root/agent.mjs.new"
-else fetch "$url/agent.mjs" "$root/agent.mjs.new"; fi
-"$node_bin" --check "$root/agent.mjs.new"
-install -m 644 -o root -g root "$root/agent.mjs.new" "$root/agent.mjs" && rm -f "$root/agent.mjs.new"
+if [[ -n "$agent_file" ]]; then cp "$agent_file" "$root/agent.new.mjs"
+else fetch "$url/agent.mjs" "$root/agent.new.mjs"; fi
+"$node_bin" --check "$root/agent.new.mjs"
+install -m 644 -o root -g root "$root/agent.new.mjs" "$root/agent.mjs" && rm -f "$root/agent.new.mjs"
 
 # --- Конфигурация и ключ ---
 printf '%s' "$key" > "$conf/push.key"; chmod 600 "$conf/push.key"; unset key

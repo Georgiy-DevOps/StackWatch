@@ -42,7 +42,7 @@ $data = Join-Path $env:ProgramData 'StackWatchAgent'
 New-Item -ItemType Directory -Force -Path $root, $data | Out-Null
 
 # --- Код агента ---
-$tmp = Join-Path $root 'agent.mjs.new'
+$tmp = Join-Path $root 'agent.new.mjs'
 if ($AgentFile) { Copy-Item $AgentFile $tmp -Force }
 else { Invoke-WebRequest -Uri "$Url/agent.mjs" -OutFile $tmp -UseBasicParsing -MaximumRedirection 0 }
 & $node --check $tmp
