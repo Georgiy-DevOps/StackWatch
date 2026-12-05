@@ -79,6 +79,7 @@ export async function createApp(options = {}) {
   const sessionTtl = 43200000;
   const sessions = new Sessions({ ttl: sessionTtl, max: 1000 });
   const sessionCookie = req => req.headers.cookie?.split(';').map(v => v.trim()).find(v => v.startsWith('pw_session='))?.slice(11) ?? '';
+  const sessionId = token => createHash('sha256').update(token).digest('hex');
   const bearerToken = req => /^Bearer (sw_[a-f\d]{64})$/.exec(String(req.headers.authorization ?? ''))?.[1] ?? '';
   // Кто делает запрос: { role, sid, token_id } или null. Без ACCESS_KEY (только localhost) — admin.
   // Bearer sw_… — для скриптов: без cookie, поэтому CSRF к нему неприменим.
@@ -190,7 +191,7 @@ export async function createApp(options = {}) {
         if (url.pathname === '/api/access/sessions/revoke-others' && method === 'POST') return json(res, 200, { revoked: sessions.revokeWhere(s => s.sid !== who.sid) });
         const accessSession = url.pathname.match(/^\/api\/access\/sessions\/([a-f\d-]{36})$/);
         if (accessSession && method === 'DELETE') { if (!sessions.revoke(accessSession[1])) throw new InputError('Сессия не найдена.', 404); return json(res, 200, { ok: true }); }
-        if (url.pathname === '/api/logout' && method === 'POST') { sessions.destroy(sessionCookie(req)); res.setHeader('Set-Cookie', 'pw_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'); return json(res, 200, { ok: true }); }
+        if (url.pathname === '/api/logout' && method === 'POST') { sessions.delete(sessionId(sessionCookie(req))); res.setHeader('Set-Cookie', 'pw_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'); return json(res, 200, { ok: true }); }
         if (url.pathname === '/api/snapshot' && method === 'GET') return json(res, 200, { ...store.snapshot(), engine: { started_at: startedAt, last_tick: engine.lastTick, active: engine.active.size, running: engine.running, error: engine.lastError }, settings: { version: '2.0.0', webhook_configured: Boolean(webhook), telegram: notifications.public(), retention_days: retentionDays, auth_enabled: Boolean(accessKey), origin, secure: origin.startsWith('https:'), backup: backups.status(), watchdog: { endpoint: `${origin}/healthz`, last_seen: store.setting('watchdog_last_seen') } } });
         if (url.pathname === '/api/notifications' && method === 'PUT') return json(res, 200, notifications.save(await body(req)));
         if (url.pathname === '/api/notifications/deliveries' && method === 'GET') return json(res, 200, store.deliveries());
