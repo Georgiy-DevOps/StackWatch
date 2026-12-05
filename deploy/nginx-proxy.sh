@@ -26,7 +26,8 @@ echo '== 1/4 Перезапуск StackWatch без Caddy, только на 127
 # Убираем контейнер Caddy от прошлой попытки (он не смог занять 80/443)
 docker compose --env-file .env.production -f compose.production.yaml rm -sf gateway >/dev/null 2>&1 || true
 docker compose --env-file .env.production -f compose.production.yaml -f compose.nginx.yaml up -d --remove-orphans
-for _ in $(seq 1 30); do curl -fsS -o /dev/null -H "Host: $domain" http://127.0.0.1:4310/ && break; sleep 2; done
+# Первые попытки могут упасть, пока контейнер стартует: ошибки повторов не печатаем
+for _ in $(seq 1 30); do curl -fs -o /dev/null -H "Host: $domain" http://127.0.0.1:4310/ && break; sleep 2; done
 curl -fsS -o /dev/null -H "Host: $domain" http://127.0.0.1:4310/ || { echo 'Приложение не отвечает на 127.0.0.1:4310' >&2; exit 1; }
 
 conf=/etc/nginx/conf.d/stackwatch.conf
@@ -79,6 +80,7 @@ server {
 NGINX
 nginx -t && systemctl reload nginx
 
-for _ in $(seq 1 10); do curl -fsS -o /dev/null "https://$domain/" && { echo "Готово: https://$domain"; echo "Ключ входа: sudo grep ACCESS_KEY $dir/.env.production"; exit 0; }; sleep 3; done
+# reload nginx асинхронный: первая попытка может попасть на старую конфигурацию
+for _ in $(seq 1 10); do curl -fs -o /dev/null "https://$domain/" && { echo "Готово: https://$domain"; echo "Ключ входа: sudo grep ACCESS_KEY $dir/.env.production"; exit 0; }; sleep 3; done
 echo "https://$domain не отвечает. Проверьте: nginx -t; journalctl -u nginx -n 30; docker compose -f $dir/compose.production.yaml ps" >&2
 exit 1
