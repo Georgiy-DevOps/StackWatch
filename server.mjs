@@ -10,8 +10,8 @@ import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
-import { AccessTokens, Sessions, can, limitFields, requiredRole, TOKEN_RE } from './lib/access.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
+import { AccessTokens, Sessions, can, limitFields, requiredRole, TOKEN_RE } from './lib/access.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const hash = text => createHash('sha256').update(text).digest();
@@ -60,7 +60,6 @@ export async function createApp(options = {}) {
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
   const gateTokens = new GateTokens(store);
-  const accessTokens = new AccessTokens(store);
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
   const startedAt = Date.now();
   let origin;
@@ -76,6 +75,7 @@ export async function createApp(options = {}) {
   };
   // Сессии хранятся на сервере (lib/access.mjs): выход, отзыв токена и перезапуск действительно
   // отзывают cookie. В памяти лежит только SHA-256 токена, сам токен знает лишь браузер.
+  const accessTokens = new AccessTokens(store);
   const sessionTtl = 43200000;
   const sessions = new Sessions({ ttl: sessionTtl, max: 1000 });
   const sessionCookie = req => req.headers.cookie?.split(';').map(v => v.trim()).find(v => v.startsWith('pw_session='))?.slice(11) ?? '';
