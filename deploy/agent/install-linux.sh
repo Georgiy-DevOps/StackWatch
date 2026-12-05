@@ -130,7 +130,9 @@ LockPersonality=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources
+# Запрещённый вызов возвращает EPERM, а не убивает процесс: Node при старте поднимает RLIMIT_NOFILE (setrlimit),
+# и жёсткий запрет @resources ронял бы агента по SIGSYS в бесконечный рестарт
+SystemCallErrorNumber=EPERM
 MemoryMax=160M
 TasksMax=64
 UMask=0077
