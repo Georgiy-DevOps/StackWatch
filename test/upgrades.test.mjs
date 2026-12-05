@@ -221,17 +221,22 @@ test('schema upgrades from v1 are additive and retain existing configuration and
   try {assert.equal(store.get('legacy').agent_token,'existing-secret');assert.equal(store.get('legacy').recovery_threshold,2);assert.equal(store.history('legacy').length,1);assert.equal(store.history('legacy')[0].suppressed,0);assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,2);}finally{store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
-test('Command Deck UI is served with a strict CSP and Trusted Types, classic UI keeps its policy', async t => {
+test('Command Deck is the home page with strict CSP and Trusted Types, classic UI moved to /classic', async t => {
   const dir=folder();
   const app=await createApp({port:0,host:'127.0.0.1',accessKey:'',publicOrigin:'',webhook:'',telegramToken:'',telegramChatId:'',dataDir:dir,healthToken:'separate-health-key-long-enough',autoBackup:false});
   t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
-  for(const route of ['/next','/next/app.js','/next/style.css']){
+  for(const route of ['/','/next/app.js','/next/style.css']){
     const r=await fetch(app.origin+route);assert.equal(r.status,200);
     const csp=r.headers.get('content-security-policy');
     assert.match(csp,/require-trusted-types-for 'script'/);assert.doesNotMatch(csp,/unsafe-inline/);
   }
+  assert.match(await (await fetch(app.origin+'/')).text(),/Command Deck/);
+  // Старые ссылки на /next ведут на главную, без open redirect
+  const moved=await fetch(app.origin+'/next',{redirect:'manual'});assert.equal(moved.status,301);assert.equal(moved.headers.get('location'),'/');
   assert.equal((await fetch(app.origin+'/next/../server.mjs')).status,404);
-  assert.doesNotMatch((await fetch(app.origin+'/')).headers.get('content-security-policy'),/trusted-types/);
+  const classic=await fetch(app.origin+'/classic');assert.equal(classic.status,200);
+  assert.doesNotMatch(classic.headers.get('content-security-policy'),/trusted-types/);
+  assert.match(await classic.text(),/Добавить сервер/);
   // В новом интерфейсе нет HTML-синков: данные агентов выводятся только как текст.
   const js=readFileSync(new URL('../public/next/app.js',import.meta.url),'utf8');
   assert.doesNotMatch(js,/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
