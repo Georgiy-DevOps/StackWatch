@@ -117,7 +117,7 @@ function renderServers(monitors) {
     return;
   }
   if (!filtered.length) { $('#server-list').innerHTML = '<div class="empty-state"><h3>Серверы не найдены</h3><p>Попробуйте другой запрос или сбросьте фильтры.</p><button class="button secondary" data-reset-filters>Сбросить фильтры</button></div>'; return; }
-  $('#server-list').innerHTML = `<div class="table-wrap"><table class="server-table"><thead><tr><th>Сервер</th><th>Окружение</th><th>Состояние</th><th>Отклик</th><th>История · 24 ч</th><th><span class="muted">Подробнее</span></th></tr></thead><tbody>${filtered.map(m => `<tr><td><div class="server-identity"><span class="server-symbol ${m.status}">${icon(m.kind === 'agent' ? 'cpu' : 'server')}</span><div><button class="server-name" data-detail="${m.id}">${esc(m.name)}</button><span class="server-target" title="${esc(m.target)}">${esc(m.target)}${m.kind === 'tcp' ? `:${m.port}` : ''}</span></div></div></td><td><span class="env-tag ${m.environment}">${m.environment.toUpperCase()}</span></td><td>${statusHtml(m.status)}</td><td class="mono latency">${m.result?.healthy && !['stale','paused','unknown'].includes(m.status) ? `${number(m.result.latency)} <span class="subtle">мс</span>` : '<span class="muted">—</span>'}</td><td>${historyHtml(m)}<div class="history-labels"><span>24 ч назад</span><span>${number(m.uptime, 2)}${m.uptime !== null ? '%' : ''}</span></div></td><td><button class="icon-button" data-detail="${m.id}" aria-label="Подробнее о ${esc(m.name)}">${icon('arrow')}</button></td></tr>`).join('')}</tbody></table></div>`;
+  $('#server-list').innerHTML = `<div class="table-wrap"><table class="server-table"><thead><tr><th>Сервер</th><th>Окружение</th><th>Состояние</th><th>Отклик</th><th>История · 24 ч</th><th><span class="muted">Подробнее</span></th></tr></thead><tbody>${filtered.map(m => `<tr><td><div class="server-identity"><span class="server-symbol ${m.status}">${icon(['agent', 'push'].includes(m.kind) ? 'cpu' : 'server')}</span><div><button class="server-name" data-detail="${m.id}">${esc(m.name)}</button><span class="server-target" title="${esc(m.target)}">${esc(m.target)}${m.kind === 'tcp' ? `:${m.port}` : ''}</span></div></div></td><td><span class="env-tag ${m.environment}">${m.environment.toUpperCase()}</span></td><td>${statusHtml(m.status)}</td><td class="mono latency">${m.result?.healthy && !['stale','paused','unknown'].includes(m.status) ? `${number(m.result.latency)} <span class="subtle">мс</span>` : '<span class="muted">—</span>'}</td><td>${historyHtml(m)}<div class="history-labels"><span>24 ч назад</span><span>${number(m.uptime, 2)}${m.uptime !== null ? '%' : ''}</span></div></td><td><button class="icon-button" data-detail="${m.id}" aria-label="Подробнее о ${esc(m.name)}">${icon('arrow')}</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 function eventHtml(event) {
   const closed = Boolean(event.ended_at), recovered = event.closure === 'recovered';
@@ -180,10 +180,36 @@ async function poll() {
 function setDemo(value) { demo = value; $('#detail-dialog').close(); render(); }
 function syncKind() {
   const kind = $('#kind').value;
-  $('#port-field').hidden = kind !== 'tcp'; $('#token-field').hidden = kind !== 'agent'; $('#http-code-field').hidden = kind === 'tcp';
+  $('#port-field').hidden = kind !== 'tcp'; $('#token-field').hidden = kind !== 'agent'; $('#http-code-field').hidden = ['tcp', 'push'].includes(kind);
   const target = $('#monitor-form').elements.target;
-  target.placeholder = kind === 'tcp' ? '192.168.1.10 или db.example.com' : kind === 'agent' ? 'https://server.example.com/health' : 'https://example.com/health';
-  $('#target-hint').textContent = kind === 'tcp' ? 'IP или домен без протокола. Порт укажите отдельно.' : kind === 'agent' ? 'Адрес агента StackWatch с путём /health.' : 'Полный URL. Проверяется точный HTTP-код, без перехода по редиректам.';
+  target.required = kind !== 'push';
+  target.placeholder = kind === 'tcp' ? '192.168.1.10 или db.example.com' : kind === 'agent' ? 'https://server.example.com/health' : kind === 'push' ? 'Например, Windows 11 · билд-машина' : 'https://example.com/health';
+  $('#target-hint').textContent = kind === 'tcp' ? 'IP или домен без протокола. Порт укажите отдельно.' : kind === 'agent' ? 'Адрес агента StackWatch с путём /health.' : kind === 'push' ? 'Необязательное описание. Агент сам отправляет метрики на этот сервер, адрес хоста не нужен.' : 'Полный URL. Проверяется точный HTTP-код, без перехода по редиректам.';
+}
+// Подробности хоста от push-агента: ОС, тома, службы, юниты. Все строки от агента — через esc().
+function hostDetails(m) {
+  const x = m.result?.metrics;
+  if (m.kind !== 'push' || !x) return '';
+  const row = (label, value) => `<div class="settings-row"><span>${label}</span><strong>${value}</strong></div>`;
+  let html = '';
+  if (x.os || x.hostname) html += row('Хост', esc([x.hostname, x.os].filter(Boolean).join(' · ')));
+  if (x.load) html += row('Load 1/5/15', esc(x.load.join(' / ')));
+  if (x.uptime_seconds !== null && x.uptime_seconds !== undefined) html += row('Аптайм', `${Math.floor(x.uptime_seconds / 86400)} дн. ${Math.floor(x.uptime_seconds % 86400 / 3600)} ч`);
+  if (x.pending_reboot) html += row('Перезагрузка', 'требуется');
+  if (x.event_errors !== undefined) html += row('Критичных событий за интервал', esc(x.event_errors));
+  for (const d of x.disks ?? []) html += row(`Том ${esc(d.mount)}`, `${number(d.used, 1)}% из ${number(d.total_gb, 1)} ГБ`);
+  for (const sv of x.services ?? []) html += row(`Служба ${esc(sv.name)}`, esc(sv.status));
+  if (x.failed_units?.length) html += row('Упавшие юниты', esc(x.failed_units.join(', ')));
+  if (x.agent_version) html += row('Версия агента', esc(x.agent_version));
+  return html;
+}
+// Ключ push-агента и команды установки. Только textContent: ничего из ответа не попадает в HTML.
+function showPushKey(id, key) {
+  const origin = data?.settings?.origin ?? location.origin;
+  $('#push-key').value = key;
+  $('#install-linux').textContent = `curl -fsSL --proto '=https' ${origin}/install/linux.sh -o install.sh\nsudo bash install.sh --url ${origin} --id ${id}`;
+  $('#install-windows').textContent = `iwr ${origin}/install/windows.ps1 -OutFile install.ps1\npowershell -ExecutionPolicy Bypass -File .\\install.ps1 -Url ${origin} -Id ${id}`;
+  $('#key-dialog').showModal(); $('#push-key').select();
 }
 function openForm(id = null) {
   if (id && demo) { toast('Демо-данные нельзя изменять. Добавьте свой сервер.'); return; }
@@ -199,7 +225,7 @@ function openForm(id = null) {
 }
 async function showDetail(id) {
   const m = dataset().monitors.find(m => m.id === id); if (!m) return;
-  $('#detail-content').innerHTML = `<div class="dialog-heading"><div><span class="eyebrow">${m.kind === 'agent' ? 'АГЕНТ' : m.kind.toUpperCase()} · ${m.environment.toUpperCase()}</span><h2>${esc(m.name)}</h2></div><button class="icon-button" data-close="detail-dialog" aria-label="Закрыть">${icon('close')}</button></div><p class="detail-target">${esc(m.target)}${m.port ? `:${m.port}` : ''}</p><div class="detail-summary">${statusHtml(m.status)}<p>${esc(m.result?.detail || 'Первая проверка ещё не завершена.')}</p></div><div class="settings-row"><span>Последняя проверка</span><strong>${dateTime(m.last_checked)}</strong></div><div class="settings-row"><span>Интервал / таймаут</span><strong>${m.interval_seconds} с / ${m.timeout_ms / 1000} с</strong></div><div class="settings-row"><span>Ошибок до тревоги</span><strong>${m.failure_threshold}</strong></div>${m.result?.tls_days !== null && m.result?.tls_days !== undefined ? `<div class="settings-row"><span>TLS истекает через</span><strong>${m.result.tls_days} дн.</strong></div>` : ''}${m.result?.metrics ? `<div class="metrics">${[['cpu', 'CPU'], ['ram', 'Память'], ['disk', 'Диск']].map(([k, label]) => `<div class="metric"><span>${label}</span><strong>${number(m.result.metrics[k], 1)}%</strong><progress value="${m.result.metrics[k]}" max="100" aria-label="${label}"></progress></div>`).join('')}</div>` : '<p class="small" style="margin:18px 0">CPU, память и диск доступны для проверок с агентом.</p>'}<h2>Последние 60 проверок</h2><div class="check-list" id="check-history">Загрузка…</div><div class="detail-actions">${demo ? '<span class="small">Пример данных. Для реального мониторинга добавьте сервер.</span>' : `<button class="button secondary" data-one-check="${m.id}" ${!m.enabled ? 'disabled' : ''}>${icon('refresh')}Проверить</button><button class="button secondary" data-edit="${m.id}">Изменить</button><button class="button secondary" data-pause="${m.id}">${m.enabled ? 'Пауза' : 'Возобновить'}</button><button class="button destructive" data-delete="${m.id}">Удалить</button>`}</div><p class="small" style="margin-top:14px">Снимок на момент открытия. Для новых результатов откройте карточку повторно.</p>`;
+  $('#detail-content').innerHTML = `<div class="dialog-heading"><div><span class="eyebrow">${m.kind === 'agent' ? 'АГЕНТ' : m.kind === 'push' ? 'PUSH-АГЕНТ' : m.kind.toUpperCase()} · ${m.environment.toUpperCase()}</span><h2>${esc(m.name)}</h2></div><button class="icon-button" data-close="detail-dialog" aria-label="Закрыть">${icon('close')}</button></div><p class="detail-target">${esc(m.target)}${m.port ? `:${m.port}` : ''}</p><div class="detail-summary">${statusHtml(m.status)}<p>${esc(m.result?.detail || 'Первая проверка ещё не завершена.')}</p></div><div class="settings-row"><span>Последняя проверка</span><strong>${dateTime(m.last_checked)}</strong></div><div class="settings-row"><span>Интервал / таймаут</span><strong>${m.interval_seconds} с / ${m.timeout_ms / 1000} с</strong></div><div class="settings-row"><span>Ошибок до тревоги</span><strong>${m.failure_threshold}</strong></div>${m.result?.tls_days !== null && m.result?.tls_days !== undefined ? `<div class="settings-row"><span>TLS истекает через</span><strong>${m.result.tls_days} дн.</strong></div>` : ''}${m.result?.metrics ? `<div class="metrics">${[['cpu', 'CPU'], ['ram', 'Память'], ['disk', 'Диск']].map(([k, label]) => `<div class="metric"><span>${label}</span><strong>${number(m.result.metrics[k], 1)}%</strong><progress value="${m.result.metrics[k]}" max="100" aria-label="${label}"></progress></div>`).join('')}</div>` : '<p class="small" style="margin:18px 0">CPU, память и диск доступны для проверок с агентом.</p>'}${hostDetails(m)}<h2>Последние 60 проверок</h2><div class="check-list" id="check-history">Загрузка…</div><div class="detail-actions">${demo ? '<span class="small">Пример данных. Для реального мониторинга добавьте сервер.</span>' : `<button class="button secondary" data-one-check="${m.id}" ${!m.enabled ? 'disabled' : ''}>${icon('refresh')}Проверить</button><button class="button secondary" data-edit="${m.id}">Изменить</button>${m.kind === 'push' ? `<button class="button secondary" data-rotate="${m.id}">Новый ключ</button>` : ''}<button class="button secondary" data-pause="${m.id}">${m.enabled ? 'Пауза' : 'Возобновить'}</button><button class="button destructive" data-delete="${m.id}">Удалить</button>`}</div><p class="small" style="margin-top:14px">Снимок на момент открытия. Для новых результатов откройте карточку повторно.</p>`;
   $('#detail-dialog').showModal();
   try {
     const history = demo ? Array.from({ length: 12 }, (_, i) => ({ ts: demoData.now - i * 30000, healthy: m.status !== 'down', latency: m.result.latency, detail: m.result.detail })) : await api(`/api/monitors/${id}/history`);
@@ -224,6 +250,7 @@ document.addEventListener('click', async event => {
     else if (el.dataset.ack) { if (demo) { demoData.incidents.find(i => i.id === el.dataset.ack).acknowledged = 1; render(); } else { await api(`/api/incidents/${el.dataset.ack}/ack`, { method: 'POST' }); await poll(); } toast('Инцидент принят. Проверки продолжаются.'); }
     else if (el.dataset.oneCheck) { const r = await api(`/api/monitors/${el.dataset.oneCheck}/check`, { method: 'POST' }); toast(r.queued ? 'Проверка поставлена в очередь.' : 'Проверка уже идёт или только что завершилась.'); }
     else if (el.dataset.pause) { const m = data.monitors.find(m => m.id === el.dataset.pause); await api(`/api/monitors/${m.id}`, { method: 'PUT', body: JSON.stringify({ enabled: !m.enabled }) }); $('#detail-dialog').close(); await poll(); toast(m.enabled ? 'Проверка приостановлена.' : 'Проверка возобновлена.'); }
+    else if (el.dataset.rotate) { if (!confirm('Выпустить новый ключ? Старый перестанет работать сразу, агент на хосте нужно будет переустановить.')) return; const r = await api(`/api/monitors/${el.dataset.rotate}/push-key`, { method: 'POST' }); $('#detail-dialog').close(); showPushKey(el.dataset.rotate, r.push_key); }
     else if (el.dataset.delete) { deleting = el.dataset.delete; $('#detail-dialog').close(); $('#confirm-text').textContent = `Удалить «${data.monitors.find(m => m.id === deleting).name}» и результаты его проверок? Журнал инцидентов сохранится.`; $('#confirm-dialog').showModal(); }
   } catch (e) { toast(e.message, true); }
 });
@@ -233,10 +260,11 @@ $('#monitor-form').addEventListener('submit', async event => {
   try {
     const payload = Object.fromEntries(new FormData(event.target));
     if (typeof pwFormPayload === 'function') Object.assign(payload, pwFormPayload());
-    await api(editing ? `/api/monitors/${editing}` : '/api/monitors', { method: editing ? 'PUT' : 'POST', body: JSON.stringify(payload) });
+    const saved = await api(editing ? `/api/monitors/${editing}` : '/api/monitors', { method: editing ? 'PUT' : 'POST', body: JSON.stringify(payload) });
     $('#monitor-dialog').close(); demo = false; environment = 'all'; $('#search').value = ''; $('#status-filter').value = 'all';
     $$('.environment-tabs button').forEach(b => b.classList.toggle('selected', b.dataset.env === 'all'));
     setView('overview'); await poll(); toast(editing ? 'Изменения сохранены.' : 'Сервер добавлен. Выполняем первую проверку.');
+    if (saved?.push_key) showPushKey(saved.id, saved.push_key);
   } catch (e) { $('#form-error').textContent = e.message; } finally { button.disabled = false; }
 });
 $('#kind').addEventListener('change', syncKind);

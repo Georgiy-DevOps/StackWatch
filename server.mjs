@@ -9,6 +9,7 @@ import { InputError, validateMonitor } from './lib/probe.mjs';
 import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
+import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const hash = text => createHash('sha256').update(text).digest();
@@ -19,6 +20,15 @@ async function body(req) {
   const chunks = []; let length = 0;
   for await (const chunk of req) { length += chunk.length; if (length > 16384) throw new InputError('Слишком большой запрос.', 413); chunks.push(chunk); }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new InputError('Некорректный JSON.'); }
+}
+
+// Сырое тело нужно для проверки HMAC: подпись считается от байтов, а не от разобранного JSON.
+async function rawBody(req, limit) {
+  const declared = Number(req.headers['content-length'] ?? 0);
+  if (declared > limit) throw new InputError('Слишком большой запрос.', 413);
+  const chunks = []; let length = 0;
+  for await (const chunk of req) { length += chunk.length; if (length > limit) throw new InputError('Слишком большой запрос.', 413); chunks.push(chunk); }
+  return Buffer.concat(chunks);
 }
 
 export async function createApp(options = {}) {
@@ -76,9 +86,14 @@ export async function createApp(options = {}) {
     return true;
   };
   const assets = new Map([
-    ['/', ['index.html', 'text/html; charset=utf-8']], ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
-    ['/style.css', ['style.css', 'text/css; charset=utf-8']], ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
-    ['/upgrade.js', ['upgrade.js', 'text/javascript; charset=utf-8']], ['/upgrade.css', ['upgrade.css', 'text/css; charset=utf-8']], ['/guide.html', ['guide.html', 'text/html; charset=utf-8']]
+    ['/', ['public/index.html', 'text/html; charset=utf-8']], ['/app.js', ['public/app.js', 'text/javascript; charset=utf-8']],
+    ['/style.css', ['public/style.css', 'text/css; charset=utf-8']], ['/favicon.svg', ['public/favicon.svg', 'image/svg+xml']],
+    ['/upgrade.js', ['public/upgrade.js', 'text/javascript; charset=utf-8']], ['/upgrade.css', ['public/upgrade.css', 'text/css; charset=utf-8']], ['/guide.html', ['public/guide.html', 'text/html; charset=utf-8']],
+    // Агент и установщики раздаются самим сервером по его TLS: хосту не нужен доступ к GitHub.
+    // Секретов в них нет; ключ вводится на хосте отдельно.
+    ['/agent.mjs', ['agent.mjs', 'text/javascript; charset=utf-8']],
+    ['/install/linux.sh', ['deploy/agent/install-linux.sh', 'text/x-shellscript; charset=utf-8']],
+    ['/install/windows.ps1', ['deploy/agent/install-windows.ps1', 'text/plain; charset=utf-8']]
   ]);
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -91,6 +106,23 @@ export async function createApp(options = {}) {
       if (req.headers.host !== new URL(origin).host) throw new InputError('Недопустимый Host.', 403);
       const url = new URL(req.url, origin);
       const method = req.method;
+      // Приём от push-агентов. Идёт ДО проверки Origin и cookie: агент не браузер,
+      // он аутентифицируется подписью HMAC своим персональным ключом (lib/ingest.mjs).
+      const ingest = url.pathname.match(/^\/api\/ingest\/([a-f\d-]{36})$/);
+      if (ingest) {
+        if (method !== 'POST') throw new InputError('Только POST.', 405);
+        if (!req.headers['content-type']?.startsWith('application/json')) throw new InputError('Требуется application/json.', 415);
+        const raw = await rawBody(req, INGEST_MAX_BYTES);
+        const m = store.get(ingest[1]);
+        // Одинаковый ответ для «нет такой проверки» и «неверная подпись»: не даём перебирать id
+        if (!m || m.kind !== 'push' || !m.push_key) throw new InputError('Неверная подпись.', 401);
+        const ts = verify({ key: m.push_key, monitorId: m.id, timestamp: req.headers['x-stackwatch-timestamp'], signature: req.headers['x-stackwatch-signature'], rawBody: raw, lastPushTs: store.state(m.id)?.last_push ?? 0 });
+        let data; try { data = JSON.parse(raw.toString('utf8')); } catch { throw new InputError('Некорректный JSON.'); }
+        const metrics = sanitizeMetrics(data);
+        store.markPush(m.id, ts);
+        if (m.enabled) store.record(m, resultFromMetrics(m, metrics), Date.now(), engine.channels(m));
+        return json(res, 202, { ok: true, interval_seconds: m.interval_seconds });
+      }
       if (!['GET', 'HEAD'].includes(method) && req.headers.origin !== origin) throw new InputError('Запрос разрешён только из этой панели.', 403);
       if (url.pathname === '/healthz' && method === 'GET') {
         if (!equal(req.headers.authorization ?? '', `Bearer ${healthToken}`)) throw new InputError('Требуется ключ наблюдателя.', 401);
@@ -145,7 +177,14 @@ export async function createApp(options = {}) {
           return json(res, 200, await backups.create());
         }
         if (url.pathname === '/api/watchdog/key' && method === 'GET') return json(res, 200, { token: healthToken });
-        if (url.pathname === '/api/monitors' && method === 'POST') { const id = store.add(validateMonitor(await body(req))); engine.tick(); return json(res, 201, { id }); }
+        if (url.pathname === '/api/monitors' && method === 'POST') {
+          const config = validateMonitor(await body(req));
+          const id = store.add(config); engine.tick();
+          // Ключ push-агента показываем один раз, при создании; в snapshot он не попадает
+          return json(res, 201, config.kind === 'push' ? { id, push_key: config.push_key } : { id });
+        }
+        const rotate = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/push-key$/);
+        if (rotate && method === 'POST') { const key = newPushKey(); store.rotatePushKey(rotate[1], key); return json(res, 200, { push_key: key }); }
         if (url.pathname === '/api/check' && method === 'POST') { let count = 0; for (const m of store.all()) if (engine.request(m.id)) count++; return json(res, 202, { queued: count }); }
         const match = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)(?:\/(history|check|detail))?$/);
         if (match) {
@@ -164,7 +203,8 @@ export async function createApp(options = {}) {
       }
       const asset = assets.get(url.pathname);
       if (!asset || !['GET', 'HEAD'].includes(method)) throw new InputError('Не найдено.', 404);
-      const content = readFileSync(path.join(root, 'public', asset[0]));
+      // Пути фиксированы в карте assets — пользовательский ввод в путь файла не попадает (нет path traversal)
+      const content = readFileSync(path.join(root, ...asset[0].split('/')));
       res.writeHead(200, { 'Content-Type': asset[1], 'Content-Length': content.length });
       res.end(method === 'HEAD' ? undefined : content);
     } catch (e) {
