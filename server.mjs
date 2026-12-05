@@ -10,6 +10,7 @@ import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
+import { AccessTokens, Sessions, can, limitFields, requiredRole, TOKEN_RE } from './lib/access.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -59,6 +60,7 @@ export async function createApp(options = {}) {
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
   const gateTokens = new GateTokens(store);
+  const accessTokens = new AccessTokens(store);
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
   const startedAt = Date.now();
   let origin;
@@ -72,20 +74,20 @@ export async function createApp(options = {}) {
     const forwarded = trustProxy ? String(req.headers['x-forwarded-for'] ?? '').split(',').map(v => v.trim()).filter(Boolean).at(-1) : '';
     return forwarded && forwarded.length <= 64 ? forwarded : req.socket.remoteAddress;
   };
-  // Сессии хранятся на сервере: выход и перезапуск действительно отзывают cookie.
-  // В памяти лежит только SHA-256 токена, сам токен знает лишь браузер.
-  const sessionTtl = 43200000, maxSessions = 1000;
-  const sessions = new Map();
+  // Сессии хранятся на сервере (lib/access.mjs): выход, отзыв токена и перезапуск действительно
+  // отзывают cookie. В памяти лежит только SHA-256 токена, сам токен знает лишь браузер.
+  const sessionTtl = 43200000;
+  const sessions = new Sessions({ ttl: sessionTtl, max: 1000 });
   const sessionCookie = req => req.headers.cookie?.split(';').map(v => v.trim()).find(v => v.startsWith('pw_session='))?.slice(11) ?? '';
-  const sessionId = token => createHash('sha256').update(token).digest('hex');
-  const loggedIn = req => {
-    if (!accessKey) return true;
-    const token = sessionCookie(req);
-    if (!/^[a-f\d]{64}$/.test(token)) return false;
-    const id = sessionId(token), expires = sessions.get(id);
-    if (!expires) return false;
-    if (expires <= Date.now()) { sessions.delete(id); return false; }
-    return true;
+  const bearerToken = req => /^Bearer (sw_[a-f\d]{64})$/.exec(String(req.headers.authorization ?? ''))?.[1] ?? '';
+  // Кто делает запрос: { role, sid, token_id } или null. Без ACCESS_KEY (только localhost) — admin.
+  // Bearer sw_… — для скриптов: без cookie, поэтому CSRF к нему неприменим.
+  const principal = req => {
+    if (!accessKey) return { role: 'admin', sid: null, token_id: null, via: 'local' };
+    const bearer = bearerToken(req);
+    if (bearer) { const t = accessTokens.verify(bearer); return t ? { role: t.role, sid: null, token_id: t.id, via: 'token' } : null; }
+    const s = sessions.get(sessionCookie(req));
+    return s ? { role: s.role, sid: s.sid, token_id: s.token_id, via: 'session' } : null;
   };
   const assets = new Map([
     ['/', ['public/next/index.html', 'text/html; charset=utf-8']], ['/classic', ['public/index.html', 'text/html; charset=utf-8']], ['/app.js', ['public/app.js', 'text/javascript; charset=utf-8']],
@@ -141,7 +143,8 @@ export async function createApp(options = {}) {
         if (!gateTokens.verify(req.headers.authorization)) throw new InputError('Неверный токен Gate.', 401);
         return json(res, 200, gateHosts(store.snapshot()));
       }
-      if (!['GET', 'HEAD'].includes(method) && req.headers.origin !== origin) throw new InputError('Запрос разрешён только из этой панели.', 403);
+      // Bearer-токен sw_… браузер сам не подставит (нет CORS), поэтому Origin для него не нужен
+      if (!['GET', 'HEAD'].includes(method) && req.headers.origin !== origin && !bearerToken(req)) throw new InputError('Запрос разрешён только из этой панели.', 403);
       if (url.pathname === '/healthz' && method === 'GET') {
         if (!equal(req.headers.authorization ?? '', `Bearer ${healthToken}`)) throw new InputError('Требуется ключ наблюдателя.', 401);
         const now = Date.now();
@@ -150,7 +153,7 @@ export async function createApp(options = {}) {
         if (req.headers['x-pulsewatch-observer'] === 'watchdog') store.setSetting('watchdog_last_seen', now);
         return json(res, ok ? 200 : 503, { service: 'pulsewatch', version: '2.0.0', ok, timestamp: now, last_tick: engine.lastTick, overdue });
       }
-      if (url.pathname === '/api/session' && method === 'GET') return json(res, 200, { required: Boolean(accessKey), logged_in: loggedIn(req) });
+      if (url.pathname === '/api/session' && method === 'GET') { const p = principal(req); return json(res, 200, { required: Boolean(accessKey), logged_in: Boolean(p), role: p?.role ?? null }); }
       if (url.pathname === '/api/login' && method === 'POST') {
         const ip = clientIp(req);
         const now = Date.now();
@@ -160,18 +163,34 @@ export async function createApp(options = {}) {
         const attempt = failures.get(ip) ?? { since: now, count: 0 };
         if (attempt.count >= 5) throw new InputError('Слишком много попыток. Повторите через минуту.', 429);
         const b = await body(req);
-        if (typeof b?.key !== 'string' || !equal(b.key, accessKey)) { attempt.count++; failures.set(ip, attempt); throw new InputError('Неверный ключ доступа.', 401); }
+        // Вход либо аварийным ACCESS_KEY (admin), либо персональным токеном sw_… с его ролью
+        const key = typeof b?.key === 'string' ? b.key : '';
+        const viaToken = TOKEN_RE.test(key) ? accessTokens.verify(key, now) : null;
+        const isMaster = !viaToken && Boolean(accessKey) && equal(key, accessKey);
+        if (!viaToken && !isMaster) { attempt.count++; failures.set(ip, attempt); throw new InputError('Неверный ключ доступа.', 401); }
         failures.delete(ip);
-        for (const [id, expires] of sessions) if (expires <= now) sessions.delete(id);
-        while (sessions.size >= maxSessions) sessions.delete(sessions.keys().next().value);
-        const token = randomBytes(32).toString('hex');
-        sessions.set(sessionId(token), now + sessionTtl);
+        const token = sessions.create({ role: viaToken ? viaToken.role : 'admin', token_id: viaToken?.id ?? null, label: viaToken ? viaToken.name : 'ACCESS_KEY', ip }, now);
         res.setHeader('Set-Cookie', `pw_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionTtl / 1000}${origin.startsWith('https:') ? '; Secure' : ''}`);
-        return json(res, 200, { ok: true });
+        return json(res, 200, { ok: true, role: viaToken ? viaToken.role : 'admin' });
       }
       if (url.pathname.startsWith('/api/')) {
-        if (!loggedIn(req)) throw new InputError('Введите ключ доступа.', 401);
-        if (url.pathname === '/api/logout' && method === 'POST') { sessions.delete(sessionId(sessionCookie(req))); res.setHeader('Set-Cookie', 'pw_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'); return json(res, 200, { ok: true }); }
+        const who = principal(req);
+        if (!who) throw new InputError('Введите ключ доступа.', 401);
+        // Права по таблице маршрутов (lib/access.mjs), по умолчанию — только admin
+        const need = requiredRole(method, url.pathname);
+        if (!can(who.role, need)) throw new InputError(`Недостаточно прав: нужна роль ${need}.`, 403);
+        if (url.pathname === '/api/me' && method === 'GET') return json(res, 200, { role: who.role, via: who.via });
+        // Роли, токены и сессии — только admin (по таблице прав)
+        if (url.pathname === '/api/access/tokens' && method === 'GET') return json(res, 200, accessTokens.list());
+        if (url.pathname === '/api/access/tokens' && method === 'POST') return json(res, 201, accessTokens.create(await body(req)));
+        const accessToken = url.pathname.match(/^\/api\/access\/tokens\/([a-f\d-]{36})$/);
+        if (accessToken && method === 'DELETE') { accessTokens.revoke(accessToken[1]); return json(res, 200, { ok: true, sessions_revoked: sessions.revokeWhere(s => s.token_id === accessToken[1]) }); }
+        if (url.pathname === '/api/access/sessions' && method === 'GET') return json(res, 200, sessions.list(who.sid));
+        // «Выйти везде, кроме этого браузера» — на случай утечки cookie или ACCESS_KEY
+        if (url.pathname === '/api/access/sessions/revoke-others' && method === 'POST') return json(res, 200, { revoked: sessions.revokeWhere(s => s.sid !== who.sid) });
+        const accessSession = url.pathname.match(/^\/api\/access\/sessions\/([a-f\d-]{36})$/);
+        if (accessSession && method === 'DELETE') { if (!sessions.revoke(accessSession[1])) throw new InputError('Сессия не найдена.', 404); return json(res, 200, { ok: true }); }
+        if (url.pathname === '/api/logout' && method === 'POST') { sessions.destroy(sessionCookie(req)); res.setHeader('Set-Cookie', 'pw_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'); return json(res, 200, { ok: true }); }
         if (url.pathname === '/api/snapshot' && method === 'GET') return json(res, 200, { ...store.snapshot(), engine: { started_at: startedAt, last_tick: engine.lastTick, active: engine.active.size, running: engine.running, error: engine.lastError }, settings: { version: '2.0.0', webhook_configured: Boolean(webhook), telegram: notifications.public(), retention_days: retentionDays, auth_enabled: Boolean(accessKey), origin, secure: origin.startsWith('https:'), backup: backups.status(), watchdog: { endpoint: `${origin}/healthz`, last_seen: store.setting('watchdog_last_seen') } } });
         if (url.pathname === '/api/notifications' && method === 'PUT') return json(res, 200, notifications.save(await body(req)));
         if (url.pathname === '/api/notifications/deliveries' && method === 'GET') return json(res, 200, store.deliveries());
@@ -225,7 +244,7 @@ export async function createApp(options = {}) {
           if (method === 'GET' && action === 'history') return json(res, 200, store.history(id));
           if (method === 'GET' && action === 'detail') return json(res, 200, { now: Date.now(), monitor: store.snapshot().monitors.find(m => m.id === id), checks: store.history(id), series: store.series(id, url.searchParams.get('range') ?? '24h'), retention_days: retentionDays });
           if (method === 'POST' && action === 'check') return json(res, 202, { queued: engine.request(id) });
-          if (method === 'PUT' && !action) { store.update(id, validateMonitor(await body(req), m)); engine.tick(); return json(res, 200, { ok: true }); }
+          if (method === 'PUT' && !action) { store.update(id, validateMonitor(limitFields(who.role, await body(req)), m)); engine.tick(); return json(res, 200, { ok: true }); }
           if (method === 'DELETE' && !action) { store.remove(id); return json(res, 200, { ok: true }); }
         }
         const ack = url.pathname.match(/^\/api\/incidents\/([a-f\d-]+)\/ack$/);
