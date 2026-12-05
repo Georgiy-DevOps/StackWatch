@@ -4,6 +4,7 @@
 #   curl -fsSL --proto '=https' https://<домен>/install/linux.sh -o install.sh
 #   less install.sh                                   # прочитайте перед запуском
 #   sudo bash install.sh --url https://<домен> --id <MONITOR_ID> [--services nginx,ssh] [--interval 30]
+#   sudo bash install.sh                              # без аргументов: адрес, ID и ключ спросит сам
 #
 # Ключ спрашивается интерактивно (не попадает в историю shell и в `ps`),
 # либо читается из stdin: sudo bash install.sh ... < push.key
@@ -30,6 +31,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $(id -u) == 0 ]] || { echo 'Запустите через sudo.' >&2; exit 1; }
+# Недостающие параметры спрашиваем интерактивно: не нужно вручную подставлять плейсхолдеры в команду
+if [[ -t 0 ]]; then
+  [[ -n "$url" ]] || read -rp 'Адрес панели (https://...): ' url
+  [[ -n "$id" ]] || read -rp 'ID проверки (из окна «Подключите хост» в панели): ' id
+fi
+url=${url%/}
 [[ -d /run/systemd/system ]] || { echo 'Нужен Linux с systemd.' >&2; exit 1; }
 # Строгая проверка всех значений: они попадут в EnvironmentFile и unit-файл
 [[ "$url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || { echo '--url: https://домен без пути и слеша в конце.' >&2; exit 1; }

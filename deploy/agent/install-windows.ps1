@@ -16,8 +16,9 @@
 #>
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory)][ValidatePattern('^https://[A-Za-z0-9.-]+(:\d{1,5})?$')][string]$Url,
-  [Parameter(Mandatory)][ValidatePattern('^[a-f0-9-]{36}$')][string]$Id,
+  # Mandatory: если параметр не передан, PowerShell сам спросит значение (без ручной правки плейсхолдеров)
+  [Parameter(Mandatory, HelpMessage = 'Адрес панели, например https://monitor.example.com')][ValidatePattern('^https://[A-Za-z0-9.-]+(:\d{1,5})?$')][string]$Url,
+  [Parameter(Mandatory, HelpMessage = 'ID проверки из окна «Подключите хост»')][ValidatePattern('^[a-f0-9-]{36}$')][string]$Id,
   [ValidatePattern('^[A-Za-z0-9_.@:-]{1,128}$')][string[]]$Services = @(),
   [ValidateRange(10, 3600)][int]$Interval = 30,
   [string]$AgentFile = ''
