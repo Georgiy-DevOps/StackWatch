@@ -22,6 +22,7 @@
       <button class="ghost" id="tv" type="button" aria-pressed="false" title="TV-режим для второго монитора (клавиша t)">TV</button>
       <button class="ghost" id="sound" type="button" aria-pressed="false" title="Звук и мигание вкладки при новом сбое">Звук: выкл</button>
       <button class="cmd" id="open-palette" type="button" aria-keyshortcuts="Control+K /"><span>Поиск хостов</span><kbd>/</kbd></button>
+      <button class="ghost" id="open-gate" type="button" title="Токены для десктоп-клиента Gate (SSH и рабочий стол)">Gate</button>
       <a class="ghost" href="/classic" title="Классический интерфейс">Классика</a>
       <button class="ghost" id="logout" type="button" hidden>Выйти</button>
     </div>
@@ -134,6 +135,21 @@
       <pre id="key-windows"></pre>
       <div class="form-actions"><button type="button" class="btn primary" data-close="key">Готово</button></div>
     </div>
+  </dialog>
+
+  <!-- Токены Gate: только право gate:read. Токен показывается один раз. -->
+  <dialog id="gate" aria-labelledby="gate-title">
+    <form class="form" id="gate-form">
+      <div class="dialog-head"><h2 id="gate-title">Gate · токены</h2><button type="button" class="x" data-close="gate" aria-label="Закрыть">×</button></div>
+      <p class="hint">Gate — десктоп-клиент SSH и рабочего стола. Токен даёт только чтение статуса хостов и отпечатка SSH. Пароли и ключи в StackWatch не передаются.</p>
+      <ul class="checks" id="gate-list"></ul>
+      <label>Название устройства<span class="copy-row"><input id="gate-name" maxlength="64" placeholder="Рабочий ноутбук" autocomplete="off"><button class="btn primary" type="submit">Выпустить</button></span></label>
+      <div id="gate-new" hidden>
+        <p class="warn-note">Токен показывается один раз. Вставьте его в Gate (кнопка «StackWatch») и закройте окно.</p>
+        <label>Токен<span class="copy-row"><input id="gate-token" readonly><button type="button" class="btn" data-copy="gate-token">Копировать</button></span></label>
+      </div>
+      <div class="form-actions"><button type="button" class="btn primary" data-close="gate">Готово</button></div>
+    </form>
   </dialog>
 
   <dialog id="confirm" aria-labelledby="confirm-title">
