@@ -16,10 +16,10 @@
 set -euo pipefail
 umask 077
 
-domain='' ref='main' ssh_port=22 repo='https://github.com/Georgiy-DevOps/StackWatch.git'
+domain='' domain_given=0 ref='main' ssh_port=22 repo='https://github.com/Georgiy-DevOps/StackWatch.git'
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --domain) domain=$2; shift 2;;
+    --domain) domain=$2; domain_given=1; shift 2;;
     --ref) ref=$2; shift 2;;
     --ssh-port) ssh_port=$2; shift 2;;
     *) echo "Неизвестный аргумент: $1" >&2; exit 1;;
@@ -90,7 +90,12 @@ if [[ ! -f "$env_file" ]]; then
   chmod 600 "$env_file"
   echo "== Создан $env_file (ключ входа ACCESS_KEY — внутри, в лог не выводится)"
 else
-  grep -q "^DOMAIN=$domain$" "$env_file" || echo "ВНИМАНИЕ: в существующем $env_file другой DOMAIN — оставляю как есть." >&2
+  # Смена домена (например, с sslip.io на свой) — одна переменная. Ключи при этом сохраняются.
+  # Агентам после смены нужно обновить STACKWATCH_URL (/etc/stackwatch-agent/agent.env или run-agent.cmd).
+  if ! grep -q "^DOMAIN=$domain$" "$env_file"; then
+    if [[ $domain_given == 1 ]]; then sed -i "s/^DOMAIN=.*/DOMAIN=$domain/" "$env_file"; echo "== DOMAIN изменён на $domain"
+    else domain=$(sed -n 's/^DOMAIN=//p' "$env_file"); echo "== Оставляю DOMAIN=$domain из $env_file"; fi
+  fi
 fi
 cd "$dir"
 docker compose --env-file .env.production -f compose.production.yaml up -d --build --remove-orphans
