@@ -6,11 +6,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Store } from './lib/store.mjs';
 import { Engine } from './lib/engine.mjs';
 import { InputError, validateMonitor } from './lib/probe.mjs';
+import { CveScanner, fimBaseline } from './lib/hids.mjs';
 import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
-import { CveScanner, fimBaseline } from './lib/hids.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -60,11 +60,6 @@ export async function createApp(options = {}) {
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
   const gateTokens = new GateTokens(store);
-  // Сверка пакетов с CVE: по умолчанию выключена — хаб не ходит наружу без явного CVE_SOURCE=osv
-  const cve = new CveScanner(store, { source: options.cveSource ?? process.env.CVE_SOURCE ?? 'off', fetchImpl: options.cveFetch, intervalHours: Math.max(1, Math.min(168, Number(process.env.CVE_SCAN_HOURS) || 12)) });
-  if (options.startEngine !== false) cve.start();
-  // Последний полный список отпечатков файлов по хосту — для «Принять как норму» (в истории хранится только diff)
-  const latestFim = new Map();
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
   const startedAt = Date.now();
   let origin;
@@ -107,6 +102,11 @@ export async function createApp(options = {}) {
   ]);
   // /next не использует inline-стили и innerHTML: строгая CSP + Trusted Types как защита от XSS через данные агентов.
   const strictCsp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+  // Сверка пакетов с CVE: по умолчанию выключена — хаб не ходит наружу без явного CVE_SOURCE=osv
+  const cve = new CveScanner(store, { source: options.cveSource ?? process.env.CVE_SOURCE ?? 'off', fetchImpl: options.cveFetch, intervalHours: Math.max(1, Math.min(168, Number(process.env.CVE_SCAN_HOURS) || 12)) });
+  if (options.startEngine !== false) cve.start();
+  // Последний полный список отпечатков файлов по хосту — для «Принять как норму» (в истории хранится только diff)
+  const latestFim = new Map();
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -242,7 +242,7 @@ export async function createApp(options = {}) {
           if (method === 'GET' && action === 'detail') return json(res, 200, { now: Date.now(), monitor: store.snapshot().monitors.find(m => m.id === id), checks: store.history(id), series: store.series(id, url.searchParams.get('range') ?? '24h'), retention_days: retentionDays, cve: m.kind === 'push' ? cve.report(id) : null });
           if (method === 'POST' && action === 'check') return json(res, 202, { queued: engine.request(id) });
           if (method === 'PUT' && !action) { store.update(id, validateMonitor(await body(req), m)); engine.tick(); return json(res, 200, { ok: true }); }
-          if (method === 'DELETE' && !action) { store.remove(id); cve.forget(id); latestFim.delete(id); return json(res, 200, { ok: true }); }
+          if (method === 'DELETE' && !action) { store.remove(id); return json(res, 200, { ok: true }); }
         }
         const ack = url.pathname.match(/^\/api\/incidents\/([a-f\d-]+)\/ack$/);
         if (ack && method === 'POST') { store.acknowledge(ack[1]); return json(res, 200, { ok: true }); }
