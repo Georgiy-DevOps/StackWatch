@@ -118,6 +118,21 @@
           <label>Напоминание, мин (0 — нет)<input name="repeat_minutes" type="number" min="0" max="1440" value="30"></label>
         </div>
       </details>
+      <!-- Игровая телеметрия: пароль RCON не вводится в панели — только имя переменной окружения на хабе -->
+      <details class="more" id="f-game" hidden><summary>Тикрейт и проверка входа</summary>
+        <div class="grid2">
+          <label>Источник тикрейта<select name="g_tick_source"><option value="off">нет</option><option value="exporter">Prometheus-экспортер</option><option value="rcon">RCON (Source / Minecraft)</option></select></label>
+          <label>Минимальный тикрейт (0 — не тревожить)<input name="g_tick_warn" type="number" min="0" max="1000" value="0"></label>
+          <label class="wide g-exporter">URL экспортера<input name="g_exporter_url" maxlength="2048" placeholder="http://10.0.0.5:9137/metrics"></label>
+          <label class="wide g-exporter">Метрика<input name="g_exporter_metric" maxlength="128" placeholder="srcds_tickrate"></label>
+          <label class="g-rcon">Порт RCON<input name="g_rcon_port" type="number" min="1" max="65535" value="27015"></label>
+          <label class="g-rcon">Команда<select name="g_rcon_command"><option value="stats">stats (Source: FPS)</option><option value="tps">tps (Paper/Spigot)</option></select></label>
+          <label class="wide g-rcon">Переменная с паролем на хабе<input name="g_rcon_password_env" maxlength="45" placeholder="RCON_EU1" autocomplete="off"></label>
+          <p class="hint wide g-rcon">RCON — полный доступ к серверу и идёт открытым текстом. Хаб шлёт только фиксированную команду, но включайте его лишь в приватной сети или VPN. Пароль положите в .env хаба (RCON_EU1=…), в базу он не попадает.</p>
+          <label class="inline wide"><input type="checkbox" name="g_join_check"> Проверка входа: A2S_PLAYER, свободные слоты, нет пароля</label>
+          <label class="inline wide"><input type="checkbox" name="g_expect_password"> Пароль на сервере — это нормально (закрытый сервер)</label>
+        </div>
+      </details>
       <p class="form-error" id="add-error" role="alert"></p>
       <div class="form-actions"><button type="button" class="btn" data-close="add">Отмена</button><button class="btn primary" type="submit" id="add-submit">Добавить</button></div>
     </form>
