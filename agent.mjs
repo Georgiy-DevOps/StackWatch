@@ -166,6 +166,45 @@ async function windowsExtras(windowSeconds) {
   } catch { return {}; }
 }
 
+// --- Данные для Gate ---
+// Отпечаток Ed25519-ключа SSH-сервера в формате OpenSSH (SHA256:base64 без '='), как `ssh-keygen -lf`.
+// Публичный ключ читается из файла; приватный ключ агент не трогает.
+function sshFingerprint() {
+  const files = process.env.AGENT_SSH_HOSTKEY ? [process.env.AGENT_SSH_HOSTKEY]
+    : process.platform === 'win32' ? [path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'ssh', 'ssh_host_ed25519_key.pub')]
+    : ['/etc/ssh/ssh_host_ed25519_key.pub'];
+  for (const f of files) {
+    try {
+      const [type, b64] = readFileSync(f, 'utf8').trim().split(/\s+/);
+      if (type !== 'ssh-ed25519' || !/^[A-Za-z0-9+/]+=*$/.test(b64 ?? '')) continue;
+      return 'SHA256:' + createHash('sha256').update(Buffer.from(b64, 'base64')).digest('base64').replace(/=+$/, '');
+    } catch { /* файла нет — SSH-сервера нет */ }
+  }
+  return null;
+}
+// Где слушает RDP 3389: none | loopback | public. Нужен Gate (рабочий стол через SSH-туннель)
+// и для тревоги, если xrdp случайно открыт наружу.
+function linuxRdp() {
+  let loop = false, pub = false;
+  for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    let text; try { text = readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n').slice(1)) {
+      const cols = line.trim().split(/\s+/);
+      if (cols[3] !== '0A') continue;
+      const [addr, port] = (cols[1] ?? '').split(':');
+      if (parseInt(port, 16) !== 3389) continue;
+      if (LOOPBACK.has(addr)) loop = true; else pub = true;
+    }
+  }
+  return pub ? 'public' : loop ? 'loopback' : 'none';
+}
+function gateInfo(extras) {
+  const rdp = process.platform === 'linux' ? linuxRdp()
+    : process.platform === 'win32' ? (extras.security?.listen_ports?.includes(3389) ? 'public' : 'none') : null;
+  const ssh = sshFingerprint();
+  return ssh || rdp ? { ssh_fingerprint: ssh, rdp } : null;
+}
+
 async function collect(windowSeconds = 60) {
   const base = { cpu: cpuSample(), ram: ramSample(), hostname: os.hostname(), platform: process.platform, uptime_seconds: Math.floor(os.uptime()), agent_version: VERSION, sampled_at: new Date().toISOString() };
   const extras = process.platform === 'linux' ? await linuxExtras() : process.platform === 'win32' ? await windowsExtras(windowSeconds) : {};
@@ -173,6 +212,7 @@ async function collect(windowSeconds = 60) {
   if (process.platform === 'linux' && process.env.AGENT_SECURITY !== '0') extras.security = await linuxSecurity(windowSeconds);
   if (process.env.AGENT_SECURITY === '0') delete extras.security;
   // disk = самый заполненный том: алерт должен сработать, даже если забит не системный диск
+  if (process.env.AGENT_GATE !== '0') { const g = gateInfo(extras); if (g) extras.gate = g; }
   const disk = extras.disks?.length ? Math.max(...extras.disks.map(d => d.used)) : diskSample().used;
   return { ...base, disk, ...extras };
 }
