@@ -9,7 +9,7 @@
 <body>
   <a class="skip" href="#main">К содержимому</a>
   <aside class="sidebar">
-    <a class="brand" href="/" aria-label="StackWatch, главная"><span class="brand-mark">⌁</span><span>StackWatch<span class="brand-caption">INFRASTRUCTURE MONITOR</span></span></a>
+    <a class="brand" href="/classic" aria-label="StackWatch, классический интерфейс"><span class="brand-mark">⌁</span><span>StackWatch<span class="brand-caption">INFRASTRUCTURE MONITOR</span></span></a>
     <div class="workspace"><span class="workspace-avatar">I</span><div>Моя инфраструктура<small>Linux & Windows</small></div></div>
     <p class="nav-label">РАБОЧЕЕ ПРОСТРАНСТВО</p>
     <nav aria-label="Главная навигация">
@@ -48,13 +48,20 @@
   </div>
   <dialog id="monitor-dialog" aria-labelledby="monitor-dialog-title"><form id="monitor-form"><div class="dialog-heading"><div><span class="eyebrow">НОВАЯ ТОЧКА КОНТРОЛЯ</span><h2 id="monitor-dialog-title">Добавить сервер</h2></div><button type="button" class="icon-button" data-close="monitor-dialog" aria-label="Закрыть"><span data-icon="close"></span></button></div><div class="form-grid">
     <label>Название<input name="name" required maxlength="80" placeholder="Например, prod-api-01"></label><label>Окружение<select name="environment"><option value="prod">Production</option><option value="staging">Staging</option><option value="dev">Development</option></select></label>
-    <label>Тип проверки<select name="kind" id="kind"><option value="http">HTTP / HTTPS</option><option value="tcp">TCP-порт</option><option value="agent">Агент · CPU, память, диск</option></select></label><label id="port-field" hidden>Порт<input name="port" type="number" min="1" max="65535" value="22"></label>
+    <label>Тип проверки<select name="kind" id="kind"><option value="push">Push-агент · Windows/Linux, без открытых портов</option><option value="http">HTTP / HTTPS</option><option value="tcp">TCP-порт</option><option value="agent">Агент · CPU, память, диск</option></select></label><label id="port-field" hidden>Порт<input name="port" type="number" min="1" max="65535" value="22"></label>
     <label class="wide" id="target-label">Адрес<input name="target" required maxlength="2048" placeholder="https://example.com/health"><small id="target-hint">Полный URL. Проверяется точный HTTP-код, без перехода по редиректам.</small></label>
     <label class="wide" id="token-field" hidden>Токен агента<input name="agent_token" type="password" autocomplete="new-password" placeholder="Значение AGENT_TOKEN"><small>Для удалённого агента используйте HTTPS или защищённую сеть/VPN.</small></label>
     <label>Интервал, секунды<input name="interval_seconds" type="number" min="10" max="3600" value="30" required></label><label>Ошибок подряд до тревоги<input name="failure_threshold" type="number" min="1" max="10" value="2" required></label>
     <details class="wide"><summary>Пороги и дополнительные параметры</summary><div class="form-grid extra-fields"><label>Таймаут, мс<input name="timeout_ms" type="number" min="500" max="30000" value="5000" required></label><label>Предупредить при задержке, мс<input name="latency_warn_ms" type="number" min="50" max="30000" value="800" required></label><label id="http-code-field">Ожидаемый HTTP-код<input name="expected_status" type="number" min="100" max="599" value="200" required></label><label>CPU, %<input name="cpu_warn" type="number" min="1" max="100" value="90" required></label><label>Память, %<input name="ram_warn" type="number" min="1" max="100" value="90" required></label><label>Диск, %<input name="disk_warn" type="number" min="1" max="100" value="90" required></label></div><p class="small">Пороги ресурсов применяются к агенту. Одна успешная проверка закрывает инцидент; предупреждения создаются сразу.</p></details>
   </div><p class="form-error" id="form-error" role="alert"></p><div class="dialog-footer"><button class="button secondary" type="button" data-close="monitor-dialog">Отмена</button><button class="button primary" type="submit" id="save-monitor">Добавить и проверять</button></div></form></dialog>
   <dialog id="detail-dialog" class="detail-dialog" aria-label="Состояние сервера"><div id="detail-content"></div></dialog>
+  <dialog id="key-dialog" aria-labelledby="key-title"><div class="dialog-heading"><div><span class="eyebrow">PUSH-АГЕНТ</span><h2 id="key-title">Подключите хост</h2></div><button type="button" class="icon-button" data-close="key-dialog" aria-label="Закрыть"><span data-icon="close"></span></button></div>
+    <p><strong>Ключ показывается один раз.</strong> Скопируйте его сейчас; потерянный ключ можно только заменить новым в карточке хоста.</p>
+    <label>Ключ агента<input id="push-key" readonly class="mono" autocomplete="off" spellcheck="false"></label>
+    <p class="small">Ubuntu / Debian (установщик спросит ключ):</p><pre class="mono" id="install-linux"></pre>
+    <p class="small">Windows 10/11 (PowerShell от администратора, нужен Node.js 24):</p><pre class="mono" id="install-windows"></pre>
+    <p class="small">Скачайте скрипт и прочитайте его перед запуском. Входящие порты на хосте не нужны.</p>
+    <div class="dialog-footer"><button class="button primary" type="button" data-close="key-dialog">Готово</button></div></dialog>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title"><div class="dialog-heading"><h2 id="confirm-title">Удалить проверку?</h2></div><p id="confirm-text"></p><div class="dialog-footer"><button class="button secondary" data-close="confirm-dialog">Отмена</button><button class="button destructive" id="confirm-delete">Удалить</button></div></dialog>
   <dialog id="login-dialog" aria-labelledby="login-title"><form id="login-form"><span class="brand-mark">⌁</span><h2 id="login-title">Вход в StackWatch</h2><p>Введите ключ доступа к вашей инфраструктуре.</p><label>Ключ доступа<input id="access-key" type="password" required autocomplete="current-password"></label><p class="form-error" id="login-error" role="alert"></p><button class="button primary" type="submit">Войти</button></form></dialog>
   <div id="toasts" class="toasts" aria-live="polite"></div>
