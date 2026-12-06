@@ -16,6 +16,7 @@ import { TelegramBot, parseAllowedUsers } from './lib/telegram.mjs';
 import { Mtls, normalizeFingerprint } from './lib/mtls.mjs';
 import { HubMetrics, startHeartbeat } from './lib/hubmetrics.mjs';
 import { LoginAnomalies, loadAsnDb, parseQuiet } from './lib/anomaly.mjs';
+import { GameTelemetry, GAME_MAX_BYTES } from './lib/gamesdk.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 import { AuditLog } from './lib/audit.mjs';
 import { AccessTokens, Sessions, can, limitFields, requiredRole, TOKEN_RE } from './lib/access.mjs';
@@ -89,6 +90,8 @@ export async function createApp(options = {}) {
   const hubMetrics = new HubMetrics(store, database, { backups, dbWarnBytes: (Number(process.env.DB_WARN_MB) || 1024) * 1048576 });
   // Аномалии входа: новая сеть, тихие часы, новый sudo (lib/anomaly.mjs, docs/login-anomalies.md)
   const anomalies = new LoginAnomalies(store, { asnDb: loadAsnDb(options.asnDb ?? process.env.ASN_DB), quiet: parseQuiet(options.loginQuietHours ?? process.env.LOGIN_QUIET_HOURS), timezone: options.loginTimezone ?? process.env.LOGIN_TZ ?? 'UTC', learnDays: Number(options.loginLearnDays ?? process.env.LOGIN_LEARN_DAYS ?? 7) });
+  // Игровая телеметрия от SDK Unity/Unreal (lib/gamesdk.mjs, docs/game-sdk.md)
+  const game = new GameTelemetry(store, { crashAlert: Number(process.env.GAME_CRASH_ALERT ?? 20), waitAlertMs: Number(process.env.GAME_MM_WAIT_ALERT_S ?? 120) * 1000 });
   const startedAt = Date.now();
   // Исправность хаба: общая для /healthz и heartbeat
   const health = (now = Date.now()) => {
@@ -225,6 +228,25 @@ export async function createApp(options = {}) {
       }
       // Успешный вход в панель → проверка аномалий (новая сеть, тихие часы) после ответа
       if (url.pathname === '/api/login' && method === 'POST') res.once('finish', () => { if (res.statusCode === 200) try { anomalies.hub(clientIp(req), res.swAuditActor?.label ?? 'panel', engine.channels()); } catch (e) { console.error('Anomaly:', e.message); } });
+      // Игровой SDK: сервер игры — HMAC серверным ключом; клиент — только крэши по публичному ключу.
+      // До проверки Origin/cookie: это не браузерная сессия.
+      const gameRoute = url.pathname.match(/^\/api\/game\/([a-f\d-]{36})\/(stats|crash)$/);
+      if (gameRoute) {
+        const [, gid, kind] = gameRoute, gm = store.get(gid);
+        if (kind === 'crash') {
+          // WebGL-билды шлют из браузера: CORS открыт только этому write-only маршруту, без cookie
+          res.setHeader('Access-Control-Allow-Origin', '*'); res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-StackWatch-Client-Key'); res.setHeader('Access-Control-Allow-Methods', 'POST');
+          if (method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+        }
+        if (method !== 'POST') throw new InputError('Только POST.', 405);
+        if (!req.headers['content-type']?.startsWith('application/json')) throw new InputError('Требуется application/json.', 415);
+        const raw = await rawBody(req, GAME_MAX_BYTES);
+        if (!gm || gm.kind !== 'game') throw new InputError(kind === 'crash' ? 'Неизвестная игра.' : 'Неверная подпись.', 401);
+        if (kind === 'stats') game.server(gid, { timestamp: req.headers['x-stackwatch-timestamp'], signature: req.headers['x-stackwatch-signature'], raw });
+        else game.crash(gid, req.headers['x-stackwatch-client-key'], clientIp(req), raw);
+        game.evaluate(gm, engine.channels(gm));
+        return json(res, 202, { ok: true });
+      }
       // Gate (десктоп-клиент): свой Bearer-токен gate:read, без cookie. Только чтение,
       // поэтому CORS не нужен и не включается: браузерные страницы ответ не прочитают.
       if (url.pathname === '/api/gate/hosts') {
@@ -318,6 +340,15 @@ export async function createApp(options = {}) {
           if (Date.now() - (backups.status().last_attempt ?? 0) < 30000 && !backups.active) throw new InputError('Повторная копия доступна через 30 секунд.', 429);
           return json(res, 200, await backups.create());
         }
+        // Игровой SDK: ключи (серверный показывается один раз) и статистика для окна хоста
+        const gameAdmin = url.pathname.match(/^\/api\/game\/([a-f\d-]{36})\/(keys|telemetry)$/);
+        if (gameAdmin) {
+          const gm = store.get(gameAdmin[1]);
+          if (!gm || gm.kind !== 'game') throw new InputError('Игровой сервер не найден.', 404);
+          if (gameAdmin[2] === 'keys' && method === 'GET') return json(res, 200, game.publicInfo(gm.id));
+          if (gameAdmin[2] === 'keys' && method === 'POST') return json(res, 201, game.issueKeys(gm.id));
+          if (gameAdmin[2] === 'telemetry' && method === 'GET') return json(res, 200, game.stats(gm.id));
+        }
         // Управление токенами Gate — только из админской сессии
         if (url.pathname === '/api/gate/tokens' && method === 'GET') return json(res, 200, gateTokens.list());
         if (url.pathname === '/api/gate/tokens' && method === 'POST') { const b = await body(req); return json(res, 201, gateTokens.create(b?.name)); }
@@ -400,7 +431,8 @@ export async function createApp(options = {}) {
   const heartbeat = startHeartbeat({ url: options.heartbeatUrl ?? process.env.HEARTBEAT_URL ?? '', seconds: Number(process.env.HEARTBEAT_SECONDS) || 60, healthy: () => health().ok, fetchImpl: options.heartbeatFetch });
   // Якорь при старте и раз в час: голова цепочки уходит в журнал процесса
   audit.anchor(); const anchorTimer = setInterval(() => audit.anchor(), 3600000); anchorTimer.unref();
-  return { origin, store, engine, server, notifications, backups, bot, hubMetrics, audit, async close() { await bot.stop(); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); await mtls.close(); heartbeat?.stop(); clearInterval(anchorTimer); store.close(); }, mtls };
+  const gamePrune = setInterval(() => { try { game.prune(retentionDays); } catch { /* следующая попытка через час */ } }, 3600000); gamePrune.unref();
+  return { origin, store, engine, server, notifications, backups, bot, hubMetrics, audit, game, async close() { await bot.stop(); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); await mtls.close(); heartbeat?.stop(); clearInterval(anchorTimer); clearInterval(gamePrune); store.close(); }, mtls };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
