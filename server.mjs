@@ -10,6 +10,7 @@ import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
+import { PerfSnapshots } from './lib/perfsnapshot.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -59,7 +60,10 @@ export async function createApp(options = {}) {
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
   const gateTokens = new GateTokens(store);
+  const snapshots = new PerfSnapshots(store);
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
+  // Снимок процессов хоста при просадке тикрейта (lib/perfsnapshot.mjs)
+  engine.onResult = (m, result) => { try { snapshots.onResult(m, result); } catch (e) { console.error('Snapshot:', e.message); } };
   const startedAt = Date.now();
   let origin;
   const failures = new Map();
@@ -228,6 +232,9 @@ export async function createApp(options = {}) {
           if (method === 'PUT' && !action) { store.update(id, validateMonitor(await body(req), m)); engine.tick(); return json(res, 200, { ok: true }); }
           if (method === 'DELETE' && !action) { store.remove(id); return json(res, 200, { ok: true }); }
         }
+        // Снимки процессов при просадках тикрейта
+        const snaps = url.pathname.match(/^\/api\/monitors\/([a-f\d-]{36})\/snapshots$/);
+        if (snaps && method === 'GET') return json(res, 200, snapshots.list(snaps[1]));
         const ack = url.pathname.match(/^\/api\/incidents\/([a-f\d-]+)\/ack$/);
         if (ack && method === 'POST') { store.acknowledge(ack[1]); return json(res, 200, { ok: true }); }
         throw new InputError('Не найдено.', 404);

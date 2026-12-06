@@ -331,11 +331,14 @@ function fillGame(m) {
   f.g_rcon_port.value = String(Number(g.rcon_port) || 27015); f.g_rcon_command.value = g.rcon_command === 'tps' ? 'tps' : 'stats';
   f.g_rcon_password_env.value = clip(g.rcon_password_env ?? '', 45);
   f.g_join_check.checked = Boolean(g.join_check); f.g_expect_password.checked = Boolean(g.expect_password);
+  // Список push-агентов для снимка процессов (имена — только как текст узлов)
+  f.g_host_monitor_id.replaceChildren(h('option', { value: '' }, 'не связан'), ...state.monitors.filter(x => x.kind === 'push' && isId(x.id)).map(x => h('option', { value: x.id }, clip(x.name, 60))));
+  f.g_host_monitor_id.value = isId(g.host_monitor_id ?? '') ? g.host_monitor_id : '';
   syncGameSource();
 }
 function gamePayload(f) {
   const src = f.get('g_tick_source');
-  return { tick_source: src, tick_warn: Number(f.get('g_tick_warn')) || 0, join_check: f.get('g_join_check') === 'on', expect_password: f.get('g_expect_password') === 'on',
+  return { tick_source: src, tick_warn: Number(f.get('g_tick_warn')) || 0, ...(f.get('g_host_monitor_id') ? { host_monitor_id: f.get('g_host_monitor_id') } : {}), join_check: f.get('g_join_check') === 'on', expect_password: f.get('g_expect_password') === 'on',
     ...(src === 'exporter' ? { exporter_url: f.get('g_exporter_url'), exporter_metric: f.get('g_exporter_metric') } : {}),
     ...(src === 'rcon' ? { rcon_port: Number(f.get('g_rcon_port')), rcon_command: f.get('g_rcon_command'), rcon_password_env: f.get('g_rcon_password_env') } : {}) };
 }
@@ -507,7 +510,7 @@ async function openDetail(id, range = detailRange) {
     ['Загрузка', Number.isInteger(mt.uptime_seconds) ? ago(mt.uptime_seconds * 1000) : null], ['Последний пакет', mm.kind === 'push' ? (mm.last_push ? `${ago(Date.now() - mm.last_push)} назад` : 'ещё нет') : null],
     ['Интервал', `${Number(mm.interval_seconds) || '—'} с · тревога после ${Number(mm.failure_threshold) || '—'} ошибок`], ['Пороги', `CPU ${mm.cpu_warn}% · RAM ${mm.ram_warn}% · диск ${mm.disk_warn}%`],
     ['Техработы', maintText(mm.maintenance)],
-    ...(mt.game ? [['Сервер', clip(mt.game.name, 80)], ['Игра', clip(mt.game.game, 64)], ['Карта', clip(mt.game.map, 64)], ['Игроки', `${mt.game.players}/${mt.game.max_players}${mt.game.bots ? ` (ботов ${mt.game.bots})` : ''}`], ['Пароль / VAC', `${mt.game.password ? 'да' : 'нет'} / ${mt.game.vac ? 'да' : 'нет'}`], ['Адрес', `${clip(mm.target, 60)}:${Number(mm.port)}`]] : []),
+    ...(mt.game ? [['Сервер', clip(mt.game.name, 80)], ['Игра', clip(mt.game.game, 64)], ['Карта', clip(mt.game.map, 64)], ['Игроки', `${mt.game.players}/${mt.game.max_players}${mt.game.bots ? ` (ботов ${mt.game.bots})` : ''}`], ['Пароль / VAC', `${mt.game.password ? 'да' : 'нет'} / ${mt.game.vac ? 'да' : 'нет'}`], ['Адрес', `${clip(mm.target, 60)}:${Number(mm.port)}`], ['Снимок при просадке', mt.game.snapshot ? clip(mt.game.snapshot, 160) : null]] : []),
     ...(Array.isArray(mt.disks) ? mt.disks.slice(0, 32).map(d => [`Том ${clip(d.mount, 40)}`, `${pct(d.used) ?? '—'}%${typeof d.total_gb === 'number' ? ` из ${Math.round(d.total_gb)} ГБ` : ''}`]) : []),
     ...(Array.isArray(mt.services) ? mt.services.slice(0, 64).map(sv => [`Служба ${clip(sv.name, 40)}`, clip(sv.status ?? sv.state, 20)]) : [])
   ].filter(([, v]) => v !== null && v !== undefined && v !== '');

@@ -7,7 +7,7 @@
 //  - pull (совместимость): HTTP /health на AGENT_HOST:AGENT_PORT с Bearer AGENT_TOKEN.
 import http from 'node:http';
 import os from 'node:os';
-import { existsSync, readFileSync, statfsSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statfsSync } from 'node:fs';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
@@ -54,6 +54,39 @@ function diskSample(p = diskPath) {
 
 // --- Linux ---
 const REAL_FS = new Set(['ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs', 'f2fs', 'jfs', 'reiserfs', 'vfat', 'exfat', 'ntfs', 'ntfs3']);
+// --- Снимок процессов (top) для разбора просадок тикрейта ---
+// Только имя процесса (comm, 15 символов) — без командной строки: в аргументах бывают пароли.
+// CPU% считается по дельте utime+stime между отправками; 100% = одно ядро целиком.
+// Для самого тяжёлого процесса — топ потоков: у игрового сервера главный поток в 100% при
+// общих 15% CPU означает «тик упёрся в одно ядро» — общая загрузка такое прячет.
+const CLK_TCK = 100;
+let procPrev = new Map(), procPrevAt = 0, threadPrev = new Map();
+function procStat(file) {
+  const raw = readFileSync(file, 'utf8'), r = raw.lastIndexOf(')');
+  const f = raw.slice(r + 2).split(' ');
+  return { name: raw.slice(raw.indexOf('(') + 1, r).slice(0, 32), ticks: Number(f[11]) + Number(f[12]), threads: Number(f[17]), rss: Number(f[21]) };
+}
+function linuxTop(limit = 8) {
+  const now = Date.now(), elapsed = (now - procPrevAt) / 1000, next = new Map(), rows = [];
+  for (const pid of readdirSync('/proc')) {
+    if (!/^\d+$/.test(pid)) continue;
+    try { const s = procStat(`/proc/${pid}/stat`); next.set(pid, s.ticks); const prev = procPrev.get(pid); if (prev !== undefined && elapsed > 0) rows.push({ pid: Number(pid), name: s.name, cpu: Math.round(((s.ticks - prev) / CLK_TCK / elapsed) * 1000) / 10, rss_mb: Math.round(s.rss * 4096 / 1048576), threads: s.threads }); } catch { /* процесс завершился */ }
+  }
+  procPrev = next; procPrevAt = now;
+  const top = rows.sort((a, b) => b.cpu - a.cpu).slice(0, limit);
+  if (top[0] && elapsed > 0) {
+    const tNext = new Map(), threads = [];
+    try {
+      for (const tid of readdirSync(`/proc/${top[0].pid}/task`).slice(0, 512)) {
+        try { const s = procStat(`/proc/${top[0].pid}/task/${tid}/stat`); const key = `${top[0].pid}/${tid}`; tNext.set(key, s.ticks); const prev = threadPrev.get(key); if (prev !== undefined) threads.push({ name: s.name, cpu: Math.round(((s.ticks - prev) / CLK_TCK / elapsed) * 1000) / 10 }); } catch { /* поток завершился */ }
+      }
+    } catch { /* нет доступа */ }
+    threadPrev = tNext;
+    top[0].top_threads = threads.sort((a, b) => b.cpu - a.cpu).slice(0, 5);
+  }
+  return top;
+}
+
 async function linuxExtras() {
   const disks = [];
   const seen = new Set();
@@ -210,6 +243,7 @@ async function collect(windowSeconds = 60) {
   const extras = process.platform === 'linux' ? await linuxExtras() : process.platform === 'win32' ? await windowsExtras(windowSeconds) : {};
   // AGENT_SECURITY=0 отключает security-телеметрию (например, если журнал читать нельзя по политике)
   if (process.platform === 'linux' && process.env.AGENT_SECURITY !== '0') extras.security = await linuxSecurity(windowSeconds);
+  if (process.platform === 'linux' && process.env.AGENT_TOP !== '0') { try { extras.top = linuxTop(); } catch { /* /proc недоступен */ } }
   if (process.env.AGENT_SECURITY === '0') delete extras.security;
   // disk = самый заполненный том: алерт должен сработать, даже если забит не системный диск
   if (process.env.AGENT_GATE !== '0') { const g = gateInfo(extras); if (g) extras.gate = g; }
