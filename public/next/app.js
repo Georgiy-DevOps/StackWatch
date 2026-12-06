@@ -463,6 +463,10 @@ async function openDetail(id, range = detailRange) {
     btn('Редактировать · e', () => openEdit(mm)),
     btn(mm.enabled === false ? 'Запустить · p' : 'Пауза · p', () => togglePause(mm)),
     btn(`Техработы · m${mm.maintenance?.mode && mm.maintenance.mode !== 'off' ? ' ●' : ''}`, () => openMaint(mm)),
+    // Пауза только оповещений (как кнопка в Telegram): проверки и инциденты продолжаются
+    isId(mm.id) ? (mm.muted_until > Date.now()
+      ? btn(`🔕 до ${new Date(mm.muted_until).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })} · снять`, () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 0 }) }); }, 'Оповещения снова включены'))
+      : btn('Тишина 1 ч', () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 60 }) }); }, 'Оповещения на паузе 1 ч. Проверки продолжаются.'))) : null,
     mm.kind === 'push' ? btn('Сменить ключ', () => ask(`Выпустить новый ключ для «${clip(mm.name, 60)}»? Старый перестанет работать сразу.`, () => act(async () => { const r = await api(`/api/monitors/${mm.id}/push-key`, { method: 'POST' }); showKey(mm.id, r.push_key); }))) : null,
     // Gate: ссылка несёт только id хоста; адрес и креды Gate берёт из своего каталога и спрашивает подтверждение
     mm.kind === 'push' && isId(mm.id) ? btn('SSH в Gate', () => openGate('ssh', mm.id)) : null,

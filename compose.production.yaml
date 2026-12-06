@@ -22,6 +22,12 @@ services:
       BACKUP_KEEP: ${BACKUP_KEEP:-7}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:-}
+      # Telegram: токен и чат импортируются только в новую базу, дальше — из панели (шифруются в БД)
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
+      TELEGRAM_ACTIONS: ${TELEGRAM_ACTIONS:-1}
+      TELEGRAM_PAUSE_MINUTES: ${TELEGRAM_PAUSE_MINUTES:-60}
     volumes:
       - pulsewatch-data:/app/data
     networks:
