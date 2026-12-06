@@ -101,3 +101,14 @@ test('access: просроченный токен не входит', async t =>
   const list = app.store.setting('access_tokens'); list[0].expires_at = Date.now() - 1; app.store.setSetting('access_tokens', list);
   assert.equal((await login(r.token)).status, 401);
 });
+
+test('интеграция ролей с новыми маршрутами: viewer читает журнал/снимки/телеметрию, но не аномалии, ключи SDK и аудит', async () => {
+  const { requiredRole } = await import('../lib/access.mjs');
+  const id = '11111111-2222-3333-4444-555555555555';
+  assert.equal(requiredRole('GET', `/api/monitors/${id}/logs`), 'viewer');
+  assert.equal(requiredRole('GET', `/api/monitors/${id}/snapshots`), 'viewer');
+  assert.equal(requiredRole('GET', `/api/game/${id}/telemetry`), 'viewer');
+  assert.equal(requiredRole('GET', '/api/security/anomalies'), 'operator');
+  assert.equal(requiredRole('POST', `/api/monitors/${id}/runbooks/restart-nginx`), 'operator');
+  for (const [m, p] of [['GET', `/api/game/${id}/keys`], ['POST', `/api/game/${id}/keys`], ['GET', '/api/audit'], ['PUT', '/api/maintenance/windows'], ['POST', '/api/mtls/revoke'], ['PUT', `/api/monitors/${id}/mtls`]]) assert.equal(requiredRole(m, p), 'admin', `${m} ${p}`);
+});
