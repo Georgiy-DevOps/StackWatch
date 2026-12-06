@@ -118,6 +118,7 @@
           <label id="f-status">HTTP-код<input name="expected_status" type="number" min="100" max="599" value="200"></label>
           <label>Успехов до восстановления<input name="recovery_threshold" type="number" min="1" max="10" value="2"></label>
           <label>Напоминание, мин (0 — нет)<input name="repeat_minutes" type="number" min="0" max="1440" value="30"></label>
+          <label class="wide">Зависит от (сбои придут одной сводкой)<select name="depends_on"><option value="">— нет —</option></select></label>
         </div>
       </details>
       <p class="form-error" id="add-error" role="alert"></p>

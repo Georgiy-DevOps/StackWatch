@@ -205,13 +205,18 @@ function history(list) {
 // Лента событий в стиле kill feed: самые свежие сверху, открытые можно принять.
 function feed() {
   const now = state.now ?? Date.now();
-  const list = (state.incidents ?? []).slice().sort((a, b) => b.started_at - a.started_at).slice(0, 12);
+  // Корреляция: связанные (parent_id) не засоряют ленту — у корня счётчик «+N связанных»
+  const all = state.incidents ?? [];
+  const kids = new Map();
+  for (const i of all) if (i.parent_id && !i.ended_at) kids.set(i.parent_id, (kids.get(i.parent_id) ?? 0) + 1);
+  const list = all.filter(i => !(i.parent_id && !i.ended_at)).sort((a, b) => b.started_at - a.started_at).slice(0, 12);
   if (!list.length) return [h('li', { class: 'empty' }, 'Тишина. Инцидентов нет.')];
   return list.map(i => {
     const open = !i.ended_at, kind = open ? (i.severity === 'down' ? 'crit' : 'warn') : 'ok';
     return h('li', { class: kind },
       h('time', {}, fmtTime(i.started_at)),
       h('div', {}, h('strong', {}, clip(i.name, 40)), ' ', h('span', { class: 'verb' }, open ? (i.severity === 'down' ? 'упал' : 'деградировал') : 'восстановлен'),
+        kids.get(i.id) ? h('span', { class: 'verb', title: all.filter(c => c.parent_id === i.id && !c.ended_at).map(c => clip(c.name, 40)).join(', ') }, ` · +${kids.get(i.id)} связанных`) : null,
         h('p', {}, clip(i.detail, 90)),
         open ? (i.acknowledged ? h('span', { class: 'acked' }, 'принят') : h('button', { type: 'button', class: 'ack', 'data-ack': i.id }, 'Принять')) : null),
       h('span', { class: 'dur' }, open ? ago(now - i.started_at) : ago(i.ended_at - i.started_at)));
@@ -337,7 +342,21 @@ function syncKind() {
 }
 $('#add-form').addEventListener('change', e => { if (e.target.name === 'kind') syncKind(); });
 let editingId = null;
-function openAdd() { if (demo) return toast('Это демо: войдите, чтобы добавлять хосты.'); editingId = null; $('#add-form').reset(); $$('#add-form [name=kind]').forEach(r => { r.disabled = false; }); $('#add-title').textContent = 'Новый хост'; $('#add-submit').textContent = 'Добавить'; $('#add-error').textContent = ''; syncKind(); $('#add').showModal(); }
+function forecastText(f) {
+  const n = v => Number.isFinite(Number(v)) ? Number(v) : null;
+  if (f.trend === 'stable') return `${n(f.used) ?? '—'}% · стабильно`;
+  if (f.trend !== 'growing' || n(f.eta_full_hours) === null) return `${n(f.used) ?? '—'}% · мало данных для прогноза`;
+  const hrs = n(f.eta_full_hours), eta = hrs < 1 ? 'меньше часа' : hrs < 48 ? `~${Math.round(hrs)} ч` : `~${Math.round(hrs / 24)} дн`;
+  return `${n(f.used)}% · +${n(f.slope_per_hour)}%/ч · заполнится через ${eta}${n(f.r2) < 0.6 ? ' (тренд неустойчивый)' : ''}`;
+}
+// Список «Зависит от»: только существующие серверы, кроме самого себя. Значения — id из snapshot (проверены isId).
+function fillDepends(selfId = null, current = null) {
+  const sel = $('#add-form').elements.depends_on; if (!sel) return;
+  const opts = (state.monitors ?? []).filter(x => x.id !== selfId && isId(x.id)).map(x => h('option', { value: x.id }, clip(x.name, 60)));
+  sel.replaceChildren(h('option', { value: '' }, '— нет —'), ...opts);
+  sel.value = current && opts.some(o => o.value === current) ? current : '';
+}
+function openAdd() { if (demo) return toast('Это демо: войдите, чтобы добавлять хосты.'); editingId = null; $('#add-form').reset(); fillDepends(); $$('#add-form [name=kind]').forEach(r => { r.disabled = false; }); $('#add-title').textContent = 'Новый хост'; $('#add-submit').textContent = 'Добавить'; $('#add-error').textContent = ''; syncKind(); $('#add').showModal(); }
 $('#add-host').addEventListener('click', openAdd);
 // Редактирование: тип проверки менять нельзя (у push-агента сломался бы ключ), секреты не подставляем.
 const EDIT_FIELDS = ['name', 'environment', 'target', 'port', 'interval_seconds', 'failure_threshold', 'cpu_warn', 'ram_warn', 'disk_warn', 'timeout_ms', 'latency_warn_ms', 'expected_status', 'recovery_threshold', 'repeat_minutes'];
@@ -345,6 +364,7 @@ function openEdit(m) {
   if (demo) return toast('Это демо: редактирование недоступно.');
   const f = $('#add-form'); f.reset(); editingId = m.id;
   $$('#add-form [name=kind]').forEach(r => { r.checked = r.value === m.kind; r.disabled = true; });
+  fillDepends(m.id, m.depends_on);
   for (const k of EDIT_FIELDS) if (f.elements[k] && m[k] !== null && m[k] !== undefined) f.elements[k].value = String(m[k]);
   $('#add-title').textContent = `Редактировать · ${clip(m.name, 40)}`; $('#add-submit').textContent = 'Сохранить'; $('#add-error').textContent = '';
   syncKind(); if (m.kind === 'agent') f.elements.agent_token.placeholder = 'оставьте пустым, чтобы не менять';
@@ -355,7 +375,7 @@ $('#add-form').addEventListener('submit', async e => {
   const f = new FormData(e.target), kind = f.get('kind');
   const num = k => Number(f.get(k));
   const payload = { name: f.get('name'), environment: f.get('environment'), target: f.get('target'), interval_seconds: num('interval_seconds'), failure_threshold: num('failure_threshold'),
-    cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes') };
+    cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes'), depends_on: f.get('depends_on') || null };
   if (!editingId) payload.kind = kind;
   if (kind === 'tcp' || kind === 'game') payload.port = num('port');
   if (kind === 'agent' && f.get('agent_token')) payload.agent_token = f.get('agent_token');
@@ -505,6 +525,10 @@ async function openDetail(id, range = detailRange) {
     btn('Редактировать · e', () => openEdit(mm)),
     btn(mm.enabled === false ? 'Запустить · p' : 'Пауза · p', () => togglePause(mm)),
     btn(`Техработы · m${mm.maintenance?.mode && mm.maintenance.mode !== 'off' ? ' ●' : ''}`, () => openMaint(mm)),
+    // Пауза только оповещений (как кнопка в Telegram): проверки и инциденты продолжаются
+    isId(mm.id) ? (mm.muted_until > Date.now()
+      ? btn(`🔕 до ${new Date(mm.muted_until).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })} · снять`, () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 0 }) }); }, 'Оповещения снова включены'))
+      : btn('Тишина 1 ч', () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 60 }) }); }, 'Оповещения на паузе 1 ч. Проверки продолжаются.'))) : null,
     mm.kind === 'push' ? btn('Сменить ключ', () => ask(`Выпустить новый ключ для «${clip(mm.name, 60)}»? Старый перестанет работать сразу.`, () => act(async () => { const r = await api(`/api/monitors/${mm.id}/push-key`, { method: 'POST' }); showKey(mm.id, r.push_key); }))) : null,
     // Gate: ссылка несёт только id хоста; адрес и креды Gate берёт из своего каталога и спрашивает подтверждение
     mm.kind === 'push' && isId(mm.id) ? btn('SSH в Gate', () => openGate('ssh', mm.id)) : null,
@@ -520,11 +544,14 @@ async function openDetail(id, range = detailRange) {
     ['Загрузка', Number.isInteger(mt.uptime_seconds) ? ago(mt.uptime_seconds * 1000) : null], ['Последний пакет', mm.kind === 'push' ? (mm.last_push ? `${ago(Date.now() - mm.last_push)} назад` : 'ещё нет') : null],
     ['Интервал', `${Number(mm.interval_seconds) || '—'} с · тревога после ${Number(mm.failure_threshold) || '—'} ошибок`], ['Пороги', `CPU ${mm.cpu_warn}% · RAM ${mm.ram_warn}% · диск ${mm.disk_warn}%`],
     ['Техработы', maintText(mm.maintenance)],
+    // Прогноз заполнения: числа с сервера, в DOM — только textContent
+    ...(Array.isArray(mm.forecast) ? mm.forecast.slice(0, 8).map(f => [`Прогноз ${clip(f.mount, 30)}`, forecastText(f)]) : []),
     ...(mt.game ? [['Сервер', clip(mt.game.name, 80)], ['Игра', clip(mt.game.game, 64)], ['Карта', clip(mt.game.map, 64)], ['Игроки', `${mt.game.players}/${mt.game.max_players}${mt.game.bots ? ` (ботов ${mt.game.bots})` : ''}`], ['Пароль / VAC', `${mt.game.password ? 'да' : 'нет'} / ${mt.game.vac ? 'да' : 'нет'}`], ['Адрес', `${clip(mm.target, 60)}:${Number(mm.port)}`]] : []),
     ...(Array.isArray(mt.disks) ? mt.disks.slice(0, 32).map(d => [`Том ${clip(d.mount, 40)}`, `${pct(d.used) ?? '—'}%${typeof d.total_gb === 'number' ? ` из ${Math.round(d.total_gb)} ГБ` : ''}`]) : []),
     ...(Array.isArray(mt.services) ? mt.services.slice(0, 64).map(sv => [`Служба ${clip(sv.name, 40)}`, clip(sv.status ?? sv.state, 20)]) : [])
   ].filter(([, v]) => v !== null && v !== undefined && v !== '');
-  $('#detail-meta').replaceChildren(...meta.map(([k, v]) => h('li', { class: /^Служба/.test(k) ? (RUNNING.has(String(v).toLowerCase()) ? 'ok' : 'crit') : '' }, h('span', {}, k), h('b', {}, String(v)))));
+  const soon = new Set((mm.forecast ?? []).filter(f => f.trend === 'growing' && f.eta_full_hours <= 48).map(f => `Прогноз ${clip(f.mount, 30)}`));
+  $('#detail-meta').replaceChildren(...meta.map(([k, v]) => h('li', { class: /^Служба/.test(k) ? (RUNNING.has(String(v).toLowerCase()) ? 'ok' : 'crit') : soon.has(k) ? 'crit' : '' }, h('span', {}, k), h('b', {}, String(v)))));
   const checks = Array.isArray(detail.checks) ? detail.checks.slice(0, 15) : [];
   $('#detail-checks').replaceChildren(...(checks.length ? checks.map(c => h('li', { class: c.status === 'down' ? 'crit' : c.status === 'degraded' ? 'warn' : 'ok' },
     h('time', {}, new Date(c.ts).toLocaleTimeString('ru-RU')), h('span', {}, clip(c.detail, 80)), h('b', {}, c.latency != null && mm.kind !== 'push' ? `${Math.round(c.latency)} мс` : ''))) : [h('li', { class: 'muted' }, 'Проверок ещё не было.')]));

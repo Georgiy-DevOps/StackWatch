@@ -10,6 +10,7 @@ import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
+import { TelegramBot, parseAllowedUsers } from './lib/telegram.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 import { AccessTokens, Sessions, can, limitFields, requiredRole, TOKEN_RE } from './lib/access.mjs';
 
@@ -59,8 +60,23 @@ export async function createApp(options = {}) {
   if (healthToken.length < 24) throw Error('HEALTH_TOKEN must contain at least 24 characters.');
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
+  // Корреляция: окно (с) и порог массового сбоя (число одновременных падений; 0 — выключить)
+  const corrWindow = Number(options.correlationWindow ?? process.env.CORRELATION_WINDOW_SECONDS ?? 180), corrStorm = Number(options.correlationStorm ?? process.env.CORRELATION_STORM_MIN ?? 3);
+  if (!Number.isInteger(corrWindow) || corrWindow < 0 || corrWindow > 3600) throw Error('CORRELATION_WINDOW_SECONDS must be an integer from 0 to 3600.');
+  if (!Number.isInteger(corrStorm) || corrStorm < 0 || corrStorm > 100) throw Error('CORRELATION_STORM_MIN must be an integer from 0 to 100.');
+  store.correlation = { ...store.correlation, windowMs: corrWindow * 1000, stormMin: corrStorm };
+  // Прогноз диска: алерт, если том заполнится быстрее чем за N часов (0 — только показ в панели)
+  const forecastAlertHours = Number(options.forecastAlertHours ?? process.env.FORECAST_ALERT_HOURS ?? 48);
+  if (!Number.isInteger(forecastAlertHours) || forecastAlertHours < 0 || forecastAlertHours > 720) throw Error('FORECAST_ALERT_HOURS must be an integer from 0 to 720.');
   const gateTokens = new GateTokens(store);
-  const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
+  // Кнопки дежурного в Telegram. Токен бота — только из env/зашифрованных настроек, в логи не пишется.
+  const bot = new TelegramBot(store, notifications, {
+    allowedUsers: parseAllowedUsers(options.telegramAllowedUsers ?? process.env.TELEGRAM_ALLOWED_USER_IDS ?? ''),
+    enabled: !['0', 'false', 'off'].includes(String(options.telegramActions ?? process.env.TELEGRAM_ACTIONS ?? '1').toLowerCase()),
+    pauseMinutes: Number(options.telegramPauseMinutes ?? process.env.TELEGRAM_PAUSE_MINUTES ?? 60),
+    ...(options.telegramFetch ? { fetchImpl: options.telegramFetch } : {})
+  });
+  const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender, bot, forecastAlertHours });
   const startedAt = Date.now();
   let origin;
   const failures = new Map();
@@ -192,7 +208,7 @@ export async function createApp(options = {}) {
         const accessSession = url.pathname.match(/^\/api\/access\/sessions\/([a-f\d-]{36})$/);
         if (accessSession && method === 'DELETE') { if (!sessions.revoke(accessSession[1])) throw new InputError('Сессия не найдена.', 404); return json(res, 200, { ok: true }); }
         if (url.pathname === '/api/logout' && method === 'POST') { sessions.delete(sessionId(sessionCookie(req))); res.setHeader('Set-Cookie', 'pw_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'); return json(res, 200, { ok: true }); }
-        if (url.pathname === '/api/snapshot' && method === 'GET') return json(res, 200, { ...store.snapshot(), engine: { started_at: startedAt, last_tick: engine.lastTick, active: engine.active.size, running: engine.running, error: engine.lastError }, settings: { version: '2.0.0', webhook_configured: Boolean(webhook), telegram: notifications.public(), retention_days: retentionDays, auth_enabled: Boolean(accessKey), origin, secure: origin.startsWith('https:'), backup: backups.status(), watchdog: { endpoint: `${origin}/healthz`, last_seen: store.setting('watchdog_last_seen') } } });
+        if (url.pathname === '/api/snapshot' && method === 'GET') return json(res, 200, { ...store.snapshot(), engine: { started_at: startedAt, last_tick: engine.lastTick, active: engine.active.size, running: engine.running, error: engine.lastError }, settings: { version: '2.0.0', webhook_configured: Boolean(webhook), telegram: { ...notifications.public(), ...bot.status() }, retention_days: retentionDays, auth_enabled: Boolean(accessKey), origin, secure: origin.startsWith('https:'), backup: backups.status(), watchdog: { endpoint: `${origin}/healthz`, last_seen: store.setting('watchdog_last_seen') } } });
         if (url.pathname === '/api/notifications' && method === 'PUT') return json(res, 200, notifications.save(await body(req)));
         if (url.pathname === '/api/notifications/deliveries' && method === 'GET') return json(res, 200, store.deliveries());
         if (url.pathname === '/api/notifications/test' && method === 'POST') {
@@ -248,6 +264,9 @@ export async function createApp(options = {}) {
           if (method === 'PUT' && !action) { store.update(id, validateMonitor(limitFields(who.role, await body(req)), m)); engine.tick(); return json(res, 200, { ok: true }); }
           if (method === 'DELETE' && !action) { store.remove(id); return json(res, 200, { ok: true }); }
         }
+        // Пауза оповещений по серверу (то же, что кнопка «Пауза» в Telegram); minutes=0 — снять
+        const mute = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/mute$/);
+        if (mute && method === 'POST') { const b = await body(req); return json(res, 200, { muted_until: store.mute(mute[1], b?.minutes) }); }
         const ack = url.pathname.match(/^\/api\/incidents\/([a-f\d-]+)\/ack$/);
         if (ack && method === 'POST') { store.acknowledge(ack[1]); return json(res, 200, { ok: true }); }
         throw new InputError('Не найдено.', 404);
@@ -270,8 +289,8 @@ export async function createApp(options = {}) {
   server.requestTimeout = 15000; server.headersTimeout = 10000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   origin = publicOrigin || `http://${host === '::1' ? '[::1]' : host}:${server.address().port}`;
-  if (options.startEngine !== false) engine.start();
-  return { origin, store, engine, server, notifications, backups, async close() { await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); store.close(); } };
+  if (options.startEngine !== false) { engine.start(); bot.start(); }
+  return { origin, store, engine, server, notifications, backups, bot, async close() { await bot.stop(); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); store.close(); } };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
