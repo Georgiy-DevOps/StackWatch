@@ -507,6 +507,44 @@ $('#access').addEventListener('close', () => { $('#access-token').value = ''; $(
 // Ключ не должен висеть в DOM после закрытия окна любым способом (Esc тоже).
 $('#key').addEventListener('close', () => { $('#key-value').value = ''; });
 
+// ── Статус-страница ──────────────────────────────────
+// Строки таблицы строятся из snapshot; публичное название по умолчанию пустое — внутреннее имя не подставляем.
+async function statusSummary() {
+  if (demo) return;
+  try {
+    const c = await api('/api/status-page');
+    $('#sp-summary').textContent = c.enabled ? `Включена · сервисов: ${(c.items ?? []).length}` : 'Выключена. Публичная страница для игроков: только то, что вы вынесете на витрину.';
+    $('#sp-link').hidden = !c.enabled;
+  } catch { /* нет прав или нет связи — панель остаётся с подсказкой */ }
+}
+$('#open-status').addEventListener('click', async () => {
+  if (demo) return toast('Это демо: войдите, чтобы настроить статус-страницу.');
+  try {
+    const c = await api('/api/status-page'), f = $('#status-form');
+    f.elements.enabled.checked = Boolean(c.enabled); f.elements.title.value = clip(c.title, 60); f.elements.announcement.value = clip(c.announcement, 280);
+    const byId = new Map((c.items ?? []).map(i => [i.monitor_id, i]));
+    $('#status-rows').replaceChildren(...state.monitors.filter(m => isId(m.id)).map(m => {
+      const it = byId.get(m.id);
+      return h('tr', { 'data-id': m.id },
+        h('td', {}, h('input', { type: 'checkbox', name: 'on', checked: Boolean(it), 'aria-label': `Показать ${clip(m.name, 40)}` })),
+        h('td', {}, clip(m.name, 40)),
+        h('td', {}, h('input', { name: 'label', maxlength: 60, value: it?.label ?? '', placeholder: 'EU #1 · Survival' })),
+        h('td', {}, h('input', { name: 'group', maxlength: 40, value: it?.group ?? '', placeholder: 'Европа' })),
+        h('td', {}, m.kind === 'game' ? h('input', { type: 'checkbox', name: 'players', checked: Boolean(it?.show_players), 'aria-label': 'Показывать онлайн' }) : '—'));
+    }));
+    $('#status-cfg').showModal();
+  } catch (e) { if (e instanceof AuthError) return showLogin(); toast(e.message, true); }
+});
+$('#status-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = $('#status-form');
+  const items = $$('#status-rows tr').filter(tr => tr.querySelector('[name=on]').checked).map(tr => ({ monitor_id: tr.dataset.id, label: tr.querySelector('[name=label]').value, group: tr.querySelector('[name=group]').value, show_players: Boolean(tr.querySelector('[name=players]')?.checked) }));
+  try {
+    await api('/api/status-page', { method: 'PUT', body: JSON.stringify({ enabled: f.elements.enabled.checked, title: f.elements.title.value, announcement: f.elements.announcement.value, items }) });
+    $('#status-cfg').close(); toast('Статус-страница сохранена'); statusSummary();
+  } catch (err) { toast(err.message, true); }
+});
+
 // ── Выбор карточки (как выделение юнита) ────────────
 function select(id) {
   selected = id;
@@ -784,4 +822,4 @@ function demoData() {
   };
 }
 
-load();
+load().then(statusSummary);
