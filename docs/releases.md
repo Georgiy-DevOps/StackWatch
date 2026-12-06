@@ -22,30 +22,39 @@ CI откажется подписывать, если `agent.mjs` измени�
 
 ## Один раз: ключ подписи (Windows, PowerShell)
 
-1. Node.js (если ещё нет; он же нужен для агента на Windows). После установки открой PowerShell заново:
+Один ключ minisign можно использовать и для StackWatch, и для Gate: подписи не перепутать,
+у них разные trusted comment (`file=release.json …` / `gate-manifest …`). Цена — общий риск:
+утечка ключа затрагивает оба проекта.
+
+1. Поставь minisign и открой PowerShell заново:
    ```powershell
-   winget install OpenJS.NodeJS.LTS
+   winget install jedisct1.minisign
    ```
-2. Создай ключ. Скрипт один файл, ничего больше не ставит, ключ появится в `Документы\StackWatch-keys`:
+2. Создай ключ (`-W` — без пароля, ключ защищает секрет GitHub):
    ```powershell
-   iwr https://raw.githubusercontent.com/Georgiy-DevOps/StackWatch/main/deploy/release/keygen.mjs -OutFile "$env:TEMP\keygen.mjs"; node "$env:TEMP\keygen.mjs"
+   cd "$HOME\Documents"; minisign -G -W -p release.pub -s release.key
    ```
-   Скрипт напечатает строку публичного ключа `RW...`. Её можно прислать в чат: я добавлю её
-   в `deploy/release/stackwatch-release.pub` отдельным PR.
+   Вторая строка `release.pub` (`RW...`) — публичный ключ. Её можно прислать в чат: я добавлю её
+   в `deploy/release/stackwatch-release.pub` (и в Gate) отдельным PR.
 3. Скопируй закрытый ключ в буфер обмена:
    ```powershell
-   Get-Content "$HOME\Documents\StackWatch-keys\stackwatch-release.key" -Raw | Set-Clipboard
+   Get-Content "$HOME\Documents\release.key" -Raw | Set-Clipboard
    ```
 4. Открой https://github.com/Georgiy-DevOps/StackWatch/settings/environments/new
    - Name: `release` → **Configure environment**;
    - **Required reviewers**: отметь, добавь себя (`Georgiy-DevOps`) → Save protection rules;
    - **Deployment branches and tags** → *Selected branches and tags* → **Add deployment branch or tag rule** → *Ref type: Tag*, шаблон `v*`;
-   - **Environment secrets** → **Add environment secret**: имя `RELEASE_SIGNING_KEY`, значение — вставь из буфера (Ctrl+V).
-5. Сохрани ключ офлайн (вставь его же из буфера в менеджер паролей как заметку), затем удали с диска и очисти буфер:
+   - **Environment secrets** → **Add environment secret**: имя `MINISIGN_SECRET_KEY`, значение — вставь из буфера (Ctrl+V).
+
+   То же окружение и секрет — в Gate: https://github.com/Georgiy-DevOps/Gate/settings/environments/new
+5. Сохрани ключ офлайн (вставь его из буфера в менеджер паролей), затем удали с диска и очисти буфер:
    ```powershell
-   Remove-Item "$HOME\Documents\StackWatch-keys\stackwatch-release.key"; Set-Clipboard -Value ' '
+   Remove-Item "$HOME\Documents\release.key"; Set-Clipboard -Value ' '
    ```
 6. Включи на GitHub 2FA с passkey/ключом, если ещё нет: https://github.com/settings/security
+
+Альтернатива без minisign: `deploy/release/keygen.mjs` (нужен Node.js) делает PEM-ключ — CI
+принимает и его в том же секрете `MINISIGN_SECRET_KEY`, но для Gate он не подходит.
 
 ## Выпуск
 
@@ -70,7 +79,7 @@ gh attestation verify agent.mjs -R Georgiy-DevOps/StackWatch
   (`/etc/stackwatch/release.pub`, `/etc/stackwatch-agent/release.pub`), а не тем, что лежит в репозитории.
 - **Взлом аккаунта + релиз через CI.** Тут подпись не спасает: CI подпишет что угодно. Защита —
   ручное подтверждение окружения `release`, 2FA на GitHub и выключатель `AUTO_UPDATE=0`.
-- **Утечка `RELEASE_SIGNING_KEY`.** Самый ценный секрет: лежит только в окружении `release`, job `check`
+- **Утечка `MINISIGN_SECRET_KEY`.** Самый ценный секрет: лежит только в окружении `release`, job `check`
   (тесты, код из PR) его не видит. При утечке: выключи автообновление на хабе, создай новый ключ и
   перезакрепи его на хабе и хостах вручную (`--pubkey`); старые релизы считай недоверенными.
 - **Откат (replay старого подписанного релиза).** CI не публикует тег старше последнего релиза,

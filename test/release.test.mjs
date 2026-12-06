@@ -61,7 +61,7 @@ test('check-agent: изменённый агент без повышения VER
 test('release.yml: actions по SHA, секрет только в окружении release, без ${{ }} в run', () => {
   const y = readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
   for (const [, ref] of y.matchAll(/uses:\s*(\S+)/g)) assert.match(ref, /@[0-9a-f]{40}$/, ref);
-  assert.equal((y.match(/secrets\.RELEASE_SIGNING_KEY/g) ?? []).length, 1);
+  assert.equal((y.match(/secrets\.MINISIGN_SECRET_KEY/g) ?? []).length, 1);
   assert.match(y.split('\n  sign:')[1], /environment: release/);
   assert.doesNotMatch(y.split('\n  sign:')[0], /secrets\./, 'job check не видит секретов');
   for (const block of y.split(/\n\s+run: \|?/).slice(1)) assert.doesNotMatch(block.split(/\n\s+- /)[0], /\$\{\{/);
