@@ -10,7 +10,10 @@
    - агент работает как запланированная задача от NT AUTHORITY\LOCAL SERVICE (минимум прав, без доступа к сети домена от имени машины);
      SYSTEM не используем: компрометация агента не должна давать полный контроль над хостом;
    - ключ лежит в C:\ProgramData\StackWatchAgent\push.key, ACL: только SYSTEM, Administrators и LOCAL SERVICE (чтение);
-   - входящих портов и правил firewall не создаём: агент только отправляет HTTPS.
+   - входящих портов и правил firewall не создаём: агент только отправляет HTTPS;
+   - agent.mjs проверяется по подписи minisign. Ключ релизов закрепляется в Program Files (писать туда может только
+     администратор) — дальше неподписанный агент или откат на старую версию не установятся.
+     Передайте -PubKey из репозитория: ключ с хаба защищает только от порчи по пути, не от взлома хаба.
   Ограничение: LOCAL SERVICE может не иметь доступа к журналу System — тогда счётчик критичных событий не отправляется.
   Чтобы он работал, добавьте учётную запись в группу «Event Log Readers».
 #>
@@ -21,7 +24,9 @@ param(
   [Parameter(Mandatory, HelpMessage = 'ID проверки из окна «Подключите хост»')][ValidatePattern('^[a-f0-9-]{36}$')][string]$Id,
   [ValidatePattern('^[A-Za-z0-9_.@:-]{1,128}$')][string[]]$Services = @(),
   [ValidateRange(10, 3600)][int]$Interval = 30,
-  [string]$AgentFile = ''
+  [string]$AgentFile = '',
+  [ValidatePattern('^(RW[A-Za-z0-9+/]{54})?$')][string]$PubKey = '',
+  [switch]$AllowUnsigned
 )
 $ErrorActionPreference = 'Stop'
 
@@ -45,6 +50,52 @@ New-Item -ItemType Directory -Force -Path $root, $data | Out-Null
 $tmp = Join-Path $root 'agent.new.mjs'
 if ($AgentFile) { Copy-Item $AgentFile $tmp -Force }
 else { Invoke-WebRequest -Uri "$Url/agent.mjs" -OutFile $tmp -UseBasicParsing -MaximumRedirection 0 }
+
+# --- Проверка подписи (тот же код, что в install-linux.sh; встроен, а не скачивается с хаба) ---
+$pin = Join-Path $root 'release.pub'; $pinVersion = Join-Path $root 'release.version'
+$pubTmp = Join-Path $root 'release.pub.new'; $sigTmp = "$tmp.minisig"
+Remove-Item $pubTmp, $sigTmp -ErrorAction SilentlyContinue
+if ($PubKey) { Set-Content -Path $pubTmp -Value "untrusted comment: stackwatch release key`n$PubKey" -Encoding ascii }
+elseif (Test-Path $pin) { Copy-Item $pin $pubTmp }
+else {
+  try { Invoke-WebRequest -Uri "$Url/install/release.pub" -OutFile $pubTmp -UseBasicParsing -MaximumRedirection 0; Write-Warning 'Ключ релизов взят с хаба (TOFU). Надёжнее передать -PubKey из репозитория.' }
+  catch { Remove-Item $pubTmp -ErrorAction SilentlyContinue }
+}
+if (Test-Path $pubTmp) {
+  if ($AgentFile) { Copy-Item "$AgentFile.minisig" $sigTmp -Force }
+  else { Invoke-WebRequest -Uri "$Url/agent.mjs.minisig" -OutFile $sigTmp -UseBasicParsing -MaximumRedirection 0 }
+  $minVersion = if (Test-Path $pinVersion) { (Get-Content $pinVersion -Raw).Trim() } else { '0.0.0' }
+  $verifier = Join-Path $root 'verify-minisig.cjs'
+  # >>> verify-minisig
+  $verifyJs = @'
+const c=require("crypto"),fs=require("fs");const [pubF,fileF,sigF,minV]=process.argv.slice(1);
+const die=m=>{console.error(m);process.exit(1)};
+const pl=fs.readFileSync(pubF,"utf8").split(/\r?\n/).find(l=>l&&!l.startsWith("untrusted comment:"));
+const pb=Buffer.from(pl||"","base64");if(pb.length!==42||pb.subarray(0,2).toString()!=="Ed")die("Некорректный публичный ключ.");
+const key=c.createPublicKey({key:Buffer.concat([Buffer.from("302a300506032b6570032100","hex"),pb.subarray(10)]),format:"der",type:"spki"});
+const L=fs.readFileSync(sigF,"utf8").split(/\r?\n/);if(L.length<4||!L[2].startsWith("trusted comment: "))die("Некорректная подпись.");
+const sb=Buffer.from(L[1],"base64");if(sb.length!==74||sb.subarray(0,2).toString()!=="ED")die("Некорректная подпись.");
+if(!sb.subarray(2,10).equals(pb.subarray(2,10)))die("Подпись сделана другим ключом.");
+const sig=sb.subarray(10),data=c.createHash("blake2b512").update(fs.readFileSync(fileF)).digest();
+if(!c.verify(null,data,key,sig))die("Подпись agent.mjs неверна.");
+const t=L[2].slice(17);if(!c.verify(null,Buffer.concat([sig,Buffer.from(t)]),key,Buffer.from(L[3],"base64")))die("Подпись комментария неверна.");
+const f=Object.fromEntries(t.split(/\s+/).map(p=>p.split("=")).filter(p=>p.length===2));
+if(f.file!=="agent.mjs"||!/^\d+\.\d+\.\d+$/.test(f.version||""))die("Подпись не для agent.mjs.");
+const a=f.version.split(".").map(Number),b=minV.split(".").map(Number);
+for(let i=0;i<3;i++){if(a[i]>b[i])break;if(a[i]<b[i])die("Откат на старую версию "+f.version+" (установлена "+minV+") запрещён.")}
+const src=fs.readFileSync(fileF,"utf8");if(!src.includes("const VERSION = \x27"+f.version+"\x27"))die("Версия в подписи не совпадает с agent.mjs.");
+console.log(f.version);
+'@
+  # <<< verify-minisig
+  Set-Content -Path $verifier -Value $verifyJs -Encoding utf8
+  $version = & $node $verifier $pubTmp $tmp $sigTmp $minVersion
+  if ($LASTEXITCODE -ne 0) { Remove-Item $tmp, $sigTmp, $pubTmp -ErrorAction SilentlyContinue; throw 'Подпись agent.mjs не прошла проверку, агент НЕ установлен.' }
+  Write-Host "Подпись agent.mjs $version верна."
+  Move-Item $pubTmp $pin -Force; Set-Content -Path $pinVersion -Value $version -Encoding ascii
+  Remove-Item $sigTmp, $verifier -ErrorAction SilentlyContinue
+} elseif ($AllowUnsigned) { Write-Warning 'Агент установлен без проверки подписи (-AllowUnsigned).' }
+else { Write-Warning 'Хаб не публикует подпись агента — проверка пропущена. Настройте подпись: docs/signed-agent.md' }
+
 & $node --check $tmp
 if ($LASTEXITCODE -ne 0) { throw 'agent.mjs не прошёл проверку синтаксиса.' }
 Move-Item $tmp (Join-Path $root 'agent.mjs') -Force
