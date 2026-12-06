@@ -100,7 +100,8 @@ renderSettings = function() {
   if (!pwSettingsLoaded) { $('#telegram-enabled').checked = tg.enabled; $('#telegram-only-prod').checked = tg.only_prod; $('#telegram-chat').value = tg.chat_id; pwSettingsLoaded = true; }
   $('#telegram-token').placeholder = tg.token_configured ? 'Оставьте пустым, чтобы сохранить токен' : 'Токен из BotFather';
   $('#telegram-test').disabled = !tg.enabled;
-  pwSetText('#telegram-summary', tg.enabled ? `Подключён: ${tg.chat_id}${tg.only_prod ? ' · только prod' : ' · все окружения'}` : 'Telegram выключен.');
+  // pwSetText пишет textContent — reason приходит с сервера, но в HTML всё равно не попадает
+  pwSetText('#telegram-summary', tg.enabled ? `Подключён: ${tg.chat_id}${tg.only_prod ? ' · только prod' : ' · все окружения'} · кнопки: ${tg.actions === 'on' ? 'вкл' : tg.actions === 'error' ? 'ошибка' : 'выкл'}${tg.reason ? ` (${tg.reason})` : ''}` : 'Telegram выключен.');
   $('#backup-summary').innerHTML = `<div class="settings-row"><span>Расписание</span><strong>Каждые ${s.backup.interval_hours} ч</strong></div><div class="settings-row"><span>Последняя копия</span><strong>${dateTime(s.backup.last_success)}</strong></div><div class="settings-row"><span>Хранится копий</span><strong>${s.backup.keep}</strong></div>${s.backup.error ? `<p class="form-error">${esc(s.backup.error)}</p>` : ''}`;
   $('#backup-now').disabled = s.backup.running;
   $('#backup-now').textContent = s.backup.running ? 'Создаём копию…' : 'Создать копию сейчас';
