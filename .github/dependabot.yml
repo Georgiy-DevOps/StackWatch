@@ -1,0 +1,16 @@
+# Закреплённые digest образов и SHA actions сами по себе не обновляются: Dependabot раз в неделю
+# предлагает PR с новым digest (патчи Alpine/Node/Caddy), а закрепление остаётся.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

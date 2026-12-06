@@ -9,3 +9,24 @@ backups
 node_modules
 .git
 test
+# Секреты не должны попасть в образ, даже если лежат в каталоге deploy/
+# (например, ca.sh deploy/mtls/certs … создаёт там ca.key, а Dockerfile копирует deploy целиком)
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+**/id_rsa*
+**/id_ed25519*
+**/*.sqlite
+**/*.sqlite-*
+**/*.tar.age
+**/runtime-settings.json
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.*.example
+# В рантайме не нужны
+.github
+docs
+sdk
+*.whl
