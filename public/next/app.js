@@ -324,7 +324,10 @@ function games() {
     return h('li', { class: st, 'data-game': m.id, tabindex: '0' },
       h('div', {}, h('strong', {}, clip(m.name, 30)), h('small', {}, m.status === 'down' ? clip(m.result?.detail ?? 'нет ответа', 40) : [clip(g.map, 24), g.game ? clip(g.game, 24) : ''].filter(Boolean).join(' · '))),
       h('span', { class: 'players' }, Number.isInteger(g.players) ? `${g.players}/${g.max_players}${g.bots ? ` +${g.bots}б` : ''}` : '—', h('span', { class: 'slots' }, fill)),
-      h('span', { class: 'tick' }, m.result?.latency != null && m.status !== 'down' ? `${Math.round(m.result.latency)} мс` : '—'));
+      h('span', { class: 'tick', title: [typeof g.tickrate === 'number' ? `Тикрейт ${g.tickrate}` : '', g.join ? (g.join.ok ? 'Вход возможен' : 'Вход невозможен') : ''].filter(Boolean).join(' · ') || null },
+        m.result?.latency != null && m.status !== 'down' ? `${Math.round(m.result.latency)} мс` : '—',
+        typeof g.tickrate === 'number' ? h('small', { class: 'tickrate' }, `${Number(g.tickrate)} tick`) : null,
+        g.join ? h('small', { class: g.join.ok ? 'join ok' : 'join crit' }, g.join.ok ? 'вход ✓' : 'вход ✗') : null));
   });
 }
 
@@ -361,11 +364,36 @@ $('#feed').addEventListener('click', e => {
   if (isId(id)) act(() => api(`/api/incidents/${id}/ack`, { method: 'POST' }), 'Инцидент принят. Проверки продолжаются.');
 });
 
+// Игровая телеметрия в форме: значения из конфига хоста (в нём нет секретов — только имя env с паролем RCON)
+function syncGameSource() {
+  const src = $('#add-form').elements.g_tick_source.value;
+  $$('#f-game .g-exporter').forEach(el => { el.hidden = src !== 'exporter'; });
+  $$('#f-game .g-rcon').forEach(el => { el.hidden = src !== 'rcon'; });
+}
+function fillGame(m) {
+  const f = $('#add-form').elements, g = m?.game ?? {};
+  f.g_tick_source.value = ['off', 'exporter', 'rcon'].includes(g.tick_source) ? g.tick_source : 'off';
+  f.g_tick_warn.value = String(Number(g.tick_warn) || 0);
+  f.g_exporter_url.value = clip(g.exporter_url ?? '', 2048); f.g_exporter_metric.value = clip(g.exporter_metric ?? '', 128);
+  f.g_rcon_port.value = String(Number(g.rcon_port) || 27015); f.g_rcon_command.value = g.rcon_command === 'tps' ? 'tps' : 'stats';
+  f.g_rcon_password_env.value = clip(g.rcon_password_env ?? '', 45);
+  f.g_join_check.checked = Boolean(g.join_check); f.g_expect_password.checked = Boolean(g.expect_password);
+  syncGameSource();
+}
+function gamePayload(f) {
+  const src = f.get('g_tick_source');
+  return { tick_source: src, tick_warn: Number(f.get('g_tick_warn')) || 0, join_check: f.get('g_join_check') === 'on', expect_password: f.get('g_expect_password') === 'on',
+    ...(src === 'exporter' ? { exporter_url: f.get('g_exporter_url'), exporter_metric: f.get('g_exporter_metric') } : {}),
+    ...(src === 'rcon' ? { rcon_port: Number(f.get('g_rcon_port')), rcon_command: f.get('g_rcon_command'), rcon_password_env: f.get('g_rcon_password_env') } : {}) };
+}
+$('#add-form').addEventListener('change', e => { if (e.target.name === 'g_tick_source') syncGameSource(); });
+
 // Форма добавления: поля зависят от типа проверки.
 function syncKind() {
   const kind = $$('#add-form [name=kind]').find(r => r.checked)?.value ?? 'push';
   const t = $('#add-form').elements.target;
   $('#f-port').hidden = !['tcp', 'game'].includes(kind); $('#f-token').hidden = kind !== 'agent';
+  $('#f-game').hidden = kind !== 'game'; if (kind === 'game') fillGame(editingId ? state.monitors.find(x => x.id === editingId) : null);
   if (kind === 'game' && !editingId && $('#add-form').elements.port.value === '22') $('#add-form').elements.port.value = '27015';
   if (kind === 'tcp' && !editingId && $('#add-form').elements.port.value === '27015') $('#add-form').elements.port.value = '22';
   $('#f-status').hidden = kind !== 'http'; $('#f-latency').hidden = kind === 'push';
@@ -411,6 +439,7 @@ $('#add-form').addEventListener('submit', async e => {
     cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes'), depends_on: f.get('depends_on') || null };
   if (!editingId) payload.kind = kind;
   if (kind === 'tcp' || kind === 'game') payload.port = num('port');
+  if (kind === 'game') payload.game = gamePayload(f);
   if (kind === 'agent' && f.get('agent_token')) payload.agent_token = f.get('agent_token');
   try {
     if (editingId) {
