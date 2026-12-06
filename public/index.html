@@ -57,6 +57,7 @@
   <dialog id="detail-dialog" class="detail-dialog" aria-label="Состояние сервера"><div id="detail-content"></div></dialog>
   <dialog id="key-dialog" aria-labelledby="key-title"><div class="dialog-heading"><div><span class="eyebrow">PUSH-АГЕНТ</span><h2 id="key-title">Подключите хост</h2></div><button type="button" class="icon-button" data-close="key-dialog" aria-label="Закрыть"><span data-icon="close"></span></button></div>
     <p><strong>Ключ показывается один раз.</strong> Скопируйте его сейчас; потерянный ключ можно только заменить новым в карточке хоста.</p>
+    <label>ID проверки<input id="push-id" readonly class="mono" autocomplete="off" spellcheck="false"></label>
     <label>Ключ агента<input id="push-key" readonly class="mono" autocomplete="off" spellcheck="false"></label>
     <p class="small">Ubuntu / Debian (установщик спросит ключ):</p><pre class="mono" id="install-linux"></pre>
     <p class="small">Windows 10/11 (PowerShell от администратора, нужен Node.js 24):</p><pre class="mono" id="install-windows"></pre>
