@@ -47,7 +47,10 @@ function osOf(m) {
   return /win/i.test(m.name) ? 'windows' : ['agent', 'push'].includes(m.kind) ? 'linux' : 'net';
 }
 
-let state = null, demo = false, filter = 'all', selected = null;
+let state = null, demo = false, filter = 'all', selected = null, role = 'admin';
+const RANK = { viewer: 1, operator: 2, admin: 3 };
+// Интерфейс прячет то, что роль всё равно не сможет сделать. Защита — на сервере (403), это только UX.
+const allowed = need => (RANK[role] ?? 0) >= (RANK[need] ?? 3);
 
 // ── Сеть ─────────────────────────────────────────────
 class AuthError extends Error {}
@@ -64,6 +67,7 @@ async function load() {
     const data = await api('/api/snapshot');
     if (!Array.isArray(data.monitors)) throw Error('Неожиданный ответ');
     $('#logout').hidden = !data.settings?.auth_enabled;
+    if (!state || demo) await loadRole();
     alarmOnNew(data.incidents ?? []);
     state = data; demo = false;
     banner(data.monitors.length ? null : 'Хостов пока нет. Нажмите «+ Хост» — для Windows и Linux лучше push-агент.');
@@ -73,6 +77,11 @@ async function load() {
     if (!state) useDemo('Хаб недоступен — показаны демо-данные.');
     $('#engine').textContent = `Нет связи с хабом · ${clip(e.message, 40)}`;
   }
+}
+async function loadRole() {
+  try { const me = await api('/api/me'); role = ['viewer', 'operator', 'admin'].includes(me.role) ? me.role : 'viewer'; } catch { role = 'viewer'; }
+  $$('[data-role]').forEach(el => { el.hidden = !allowed(el.dataset.role); });
+  const b = $('#role-badge'); b.hidden = role === 'admin'; b.textContent = role;
 }
 function useDemo(text) { state = demoData(); demo = true; banner(text); render(); }
 function banner(text) { const b = $('#mode-banner'); b.hidden = !text; b.textContent = text ?? ''; }
@@ -196,13 +205,18 @@ function history(list) {
 // Лента событий в стиле kill feed: самые свежие сверху, открытые можно принять.
 function feed() {
   const now = state.now ?? Date.now();
-  const list = (state.incidents ?? []).slice().sort((a, b) => b.started_at - a.started_at).slice(0, 12);
+  // Корреляция: связанные (parent_id) не засоряют ленту — у корня счётчик «+N связанных»
+  const all = state.incidents ?? [];
+  const kids = new Map();
+  for (const i of all) if (i.parent_id && !i.ended_at) kids.set(i.parent_id, (kids.get(i.parent_id) ?? 0) + 1);
+  const list = all.filter(i => !(i.parent_id && !i.ended_at)).sort((a, b) => b.started_at - a.started_at).slice(0, 12);
   if (!list.length) return [h('li', { class: 'empty' }, 'Тишина. Инцидентов нет.')];
   return list.map(i => {
     const open = !i.ended_at, kind = open ? (i.severity === 'down' ? 'crit' : 'warn') : 'ok';
     return h('li', { class: kind },
       h('time', {}, fmtTime(i.started_at)),
       h('div', {}, h('strong', {}, clip(i.name, 40)), ' ', h('span', { class: 'verb' }, open ? (i.severity === 'down' ? 'упал' : 'деградировал') : 'восстановлен'),
+        kids.get(i.id) ? h('span', { class: 'verb', title: all.filter(c => c.parent_id === i.id && !c.ended_at).map(c => clip(c.name, 40)).join(', ') }, ` · +${kids.get(i.id)} связанных`) : null,
         h('p', {}, clip(i.detail, 90)),
         open ? (i.acknowledged ? h('span', { class: 'acked' }, 'принят') : h('button', { type: 'button', class: 'ack', 'data-ack': i.id }, 'Принять')) : null),
       h('span', { class: 'dur' }, open ? ago(now - i.started_at) : ago(i.ended_at - i.started_at)));
@@ -210,6 +224,37 @@ function feed() {
 }
 
 // Будущие панели (план P1/P2). В реальном режиме — честная заглушка, без выдуманных цифр.
+// FIM: сколько файлов изменилось относительно эталона (данные с сервера, только числа и пути как текст)
+function fimChanges(m) {
+  const f = m.result?.metrics?.fim; if (!f) return 0;
+  return ['changed', 'added', 'removed'].reduce((a, k) => a + (Array.isArray(f[k]) ? f[k].length : 0), 0);
+}
+// Окно хоста: целостность файлов и CVE пакетов. Ссылки на OSV строятся только из id по шаблону.
+function renderHids(detail, mm) {
+  const f = mm.result?.metrics?.fim, c = detail.cve, upd = mm.result?.metrics?.security_updates;
+  const box = $('#detail-hids'); box.hidden = !f && !(c && (c.packages || c.enabled)) && upd === undefined;
+  if (box.hidden) return;
+  const li = (k, v, cls = '') => h('li', { class: cls }, h('span', {}, k), h('b', {}, v));
+  const rows = [];
+  if (f) {
+    rows.push(li('Файлов под контролем', `${Number(f.files) || 0}${f.source === 'helper' ? ' · помощник' : ''}`));
+    for (const [k, label] of [['changed', 'Изменён'], ['added', 'Новый'], ['removed', 'Удалён']]) for (const p of (Array.isArray(f[k]) ? f[k] : []).slice(0, 10)) rows.push(li(label, clip(p, 80), 'crit'));
+    if (Array.isArray(f.gaps) && f.gaps.length) rows.push(li('Нет доступа', `${f.gaps.slice(0, 3).map(g => clip(g, 40)).join(', ')}${f.gaps.length > 3 ? '…' : ''} · установите stackwatch-fim`, 'warn'));
+  }
+  if (Number.isInteger(upd)) rows.push(li('Security-обновлений ждут', String(upd), upd ? 'warn' : 'ok'));
+  if (c) {
+    if (!c.enabled) rows.push(li('CVE', c.packages ? `${c.packages} пакетов получено · сверка выключена (CVE_SOURCE=osv)` : 'сверка выключена (CVE_SOURCE=osv)'));
+    else if (!c.scanned_at) rows.push(li('CVE', c.packages ? `${c.packages} пакетов · сверка в очереди` : 'ждём список пакетов от агента 2.3+'));
+    else {
+      rows.push(li('CVE', `${Number(c.total) || 0} в ${(c.vulnerable ?? []).length} пакетах · ${clip(c.ecosystem, 24)} · ${ago(Date.now() - c.scanned_at)} назад${c.error ? ` · ошибка: ${clip(c.error, 60)}` : ''}`, c.total ? 'warn' : 'ok'));
+      for (const v of (c.vulnerable ?? []).slice(0, 8)) {
+        const ids = (Array.isArray(v.ids) ? v.ids : []).filter(id => /^[A-Z][A-Z\d]{1,15}-[\w.:-]{1,64}$/.test(id)).slice(0, 3);
+        rows.push(h('li', {}, h('span', {}, `${clip(v.name, 40)} ${clip(v.version, 30)}`), h('b', {}, ...ids.flatMap((id, i) => [i ? ', ' : '', h('a', { href: `https://osv.dev/vulnerability/${encodeURIComponent(id)}`, target: '_blank', rel: 'noopener noreferrer' }, id)]), Number(v.count) > ids.length ? ` +${Number(v.count) - ids.length}` : '')));
+      }
+    }
+  }
+  $('#detail-hids-list').replaceChildren(...rows);
+}
 // Панель безопасности: сводка по security-телеметрии push-агентов (HIDS-lite).
 function security() {
   const hosts = state.monitors.filter(m => m.result?.metrics?.security);
@@ -224,12 +269,14 @@ function security() {
   if (hosts.some(m => m.result.metrics.platform === 'win32')) items.push(row('Из них RDP', String(rdp), rdp ? 'warn' : 'ok'));
   // По хостам: новые порты / админы относительно эталона — с кнопкой «Принять как норму»
   for (const m of hosts) {
-    const sec = m.result.metrics.security, np = sec.new_ports ?? [], na = sec.new_admins ?? [];
-    if (!np.length && !na.length) continue;
-    const accept = h('button', { type: 'button', class: 'ack', 'data-accept': m.id, title: 'Сделать текущие порты и администраторов эталоном' }, 'Принять как норму');
-    items.push(h('li', { class: 'crit host-sec' }, h('span', {}, clip(m.name, 30)), h('b', {}, [np.length ? `порты ${np.slice(0, 6).join(', ')}` : '', na.length ? `админы ${na.slice(0, 3).map(a => clip(a, 24)).join(', ')}` : ''].filter(Boolean).join(' · ')), accept));
+    const sec = m.result.metrics.security, np = sec.new_ports ?? [], na = sec.new_admins ?? [], fc = fimChanges(m);
+    if (!np.length && !na.length && !fc) continue;
+    const accept = h('button', { type: 'button', class: 'ack', 'data-accept': m.id, title: 'Сделать текущие порты, администраторов и отпечатки файлов эталоном' }, 'Принять как норму');
+    items.push(h('li', { class: 'crit host-sec' }, h('span', {}, clip(m.name, 30)), h('b', {}, [np.length ? `порты ${np.slice(0, 6).join(', ')}` : '', na.length ? `админы ${na.slice(0, 3).map(a => clip(a, 24)).join(', ')}` : '', fc ? `файлы ${fc}` : ''].filter(Boolean).join(' · ')), accept));
   }
-  if (!hosts.some(m => (m.result.metrics.security.new_ports ?? []).length || (m.result.metrics.security.new_admins ?? []).length)) items.push(row('Новые порты и администраторы', 'нет', 'ok'));
+  if (!hosts.some(m => (m.result.metrics.security.new_ports ?? []).length || (m.result.metrics.security.new_admins ?? []).length || fimChanges(m))) items.push(row('Новые порты, админы, изменения файлов', 'нет', 'ok'));
+  const upd = hosts.filter(m => Number(m.result.metrics.security_updates) > 0);
+  if (upd.length) items.push(row('Security-обновления ждут', upd.slice(0, 4).map(m => `${clip(m.name, 16)}: ${Number(m.result.metrics.security_updates)}`).join(', '), 'warn'));
   const off = (k, bad) => hosts.filter(m => m.result.metrics.security[k] === bad).map(m => clip(m.name, 20));
   const fwOff = off('firewall', 'inactive'), defOff = off('defender', 'off');
   items.push(row('Файрвол', fwOff.length ? `выкл: ${fwOff.join(', ')}` : 'включён везде', fwOff.length ? 'crit' : 'ok'));
@@ -277,7 +324,10 @@ function games() {
     return h('li', { class: st, 'data-game': m.id, tabindex: '0' },
       h('div', {}, h('strong', {}, clip(m.name, 30)), h('small', {}, m.status === 'down' ? clip(m.result?.detail ?? 'нет ответа', 40) : [clip(g.map, 24), g.game ? clip(g.game, 24) : ''].filter(Boolean).join(' · '))),
       h('span', { class: 'players' }, Number.isInteger(g.players) ? `${g.players}/${g.max_players}${g.bots ? ` +${g.bots}б` : ''}` : '—', h('span', { class: 'slots' }, fill)),
-      h('span', { class: 'tick' }, m.result?.latency != null && m.status !== 'down' ? `${Math.round(m.result.latency)} мс` : '—'));
+      h('span', { class: 'tick', title: [typeof g.tickrate === 'number' ? `Тикрейт ${g.tickrate}` : '', g.join ? (g.join.ok ? 'Вход возможен' : 'Вход невозможен') : ''].filter(Boolean).join(' · ') || null },
+        m.result?.latency != null && m.status !== 'down' ? `${Math.round(m.result.latency)} мс` : '—',
+        typeof g.tickrate === 'number' ? h('small', { class: 'tickrate' }, `${Number(g.tickrate)} tick`) : null,
+        g.join ? h('small', { class: g.join.ok ? 'join ok' : 'join crit' }, g.join.ok ? 'вход ✓' : 'вход ✗') : null));
   });
 }
 
@@ -286,7 +336,7 @@ function showLogin() { const d = $('#login'); if (!d.open) { $('#login-error').t
 $('#login-form').addEventListener('submit', async e => {
   e.preventDefault();
   const key = $('#login-key').value;
-  try { await api('/api/login', { method: 'POST', body: JSON.stringify({ key }) }); $('#login-key').value = ''; $('#login').close(); await load(); }
+  try { await api('/api/login', { method: 'POST', body: JSON.stringify({ key }) }); $('#login-key').value = ''; $('#login').close(); await loadRole(); await load(); }
   catch (err) { $('#login-error').textContent = err.message; }
 });
 $('#login-demo').addEventListener('click', () => { $('#login').close(); useDemo('Демо-данные. Войдите, чтобы увидеть свои серверы.'); });
@@ -314,11 +364,39 @@ $('#feed').addEventListener('click', e => {
   if (isId(id)) act(() => api(`/api/incidents/${id}/ack`, { method: 'POST' }), 'Инцидент принят. Проверки продолжаются.');
 });
 
+// Игровая телеметрия в форме: значения из конфига хоста (в нём нет секретов — только имя env с паролем RCON)
+function syncGameSource() {
+  const src = $('#add-form').elements.g_tick_source.value;
+  $$('#f-game .g-exporter').forEach(el => { el.hidden = src !== 'exporter'; });
+  $$('#f-game .g-rcon').forEach(el => { el.hidden = src !== 'rcon'; });
+}
+function fillGame(m) {
+  const f = $('#add-form').elements, g = m?.game ?? {};
+  f.g_tick_source.value = ['off', 'exporter', 'rcon'].includes(g.tick_source) ? g.tick_source : 'off';
+  f.g_tick_warn.value = String(Number(g.tick_warn) || 0);
+  f.g_exporter_url.value = clip(g.exporter_url ?? '', 2048); f.g_exporter_metric.value = clip(g.exporter_metric ?? '', 128);
+  f.g_rcon_port.value = String(Number(g.rcon_port) || 27015); f.g_rcon_command.value = g.rcon_command === 'tps' ? 'tps' : 'stats';
+  f.g_rcon_password_env.value = clip(g.rcon_password_env ?? '', 45);
+  f.g_join_check.checked = Boolean(g.join_check); f.g_expect_password.checked = Boolean(g.expect_password);
+  // Список push-агентов для снимка процессов (имена — только как текст узлов)
+  f.g_host_monitor_id.replaceChildren(h('option', { value: '' }, 'не связан'), ...state.monitors.filter(x => x.kind === 'push' && isId(x.id)).map(x => h('option', { value: x.id }, clip(x.name, 60))));
+  f.g_host_monitor_id.value = isId(g.host_monitor_id ?? '') ? g.host_monitor_id : '';
+  syncGameSource();
+}
+function gamePayload(f) {
+  const src = f.get('g_tick_source');
+  return { tick_source: src, tick_warn: Number(f.get('g_tick_warn')) || 0, ...(f.get('g_host_monitor_id') ? { host_monitor_id: f.get('g_host_monitor_id') } : {}), join_check: f.get('g_join_check') === 'on', expect_password: f.get('g_expect_password') === 'on',
+    ...(src === 'exporter' ? { exporter_url: f.get('g_exporter_url'), exporter_metric: f.get('g_exporter_metric') } : {}),
+    ...(src === 'rcon' ? { rcon_port: Number(f.get('g_rcon_port')), rcon_command: f.get('g_rcon_command'), rcon_password_env: f.get('g_rcon_password_env') } : {}) };
+}
+$('#add-form').addEventListener('change', e => { if (e.target.name === 'g_tick_source') syncGameSource(); });
+
 // Форма добавления: поля зависят от типа проверки.
 function syncKind() {
   const kind = $$('#add-form [name=kind]').find(r => r.checked)?.value ?? 'push';
   const t = $('#add-form').elements.target;
   $('#f-port').hidden = !['tcp', 'game'].includes(kind); $('#f-token').hidden = kind !== 'agent';
+  $('#f-game').hidden = kind !== 'game'; if (kind === 'game') fillGame(editingId ? state.monitors.find(x => x.id === editingId) : null);
   if (kind === 'game' && !editingId && $('#add-form').elements.port.value === '22') $('#add-form').elements.port.value = '27015';
   if (kind === 'tcp' && !editingId && $('#add-form').elements.port.value === '27015') $('#add-form').elements.port.value = '22';
   $('#f-status').hidden = kind !== 'http'; $('#f-latency').hidden = kind === 'push';
@@ -328,7 +406,21 @@ function syncKind() {
 }
 $('#add-form').addEventListener('change', e => { if (e.target.name === 'kind') syncKind(); });
 let editingId = null;
-function openAdd() { if (demo) return toast('Это демо: войдите, чтобы добавлять хосты.'); editingId = null; $('#add-form').reset(); $$('#add-form [name=kind]').forEach(r => { r.disabled = false; }); $('#add-title').textContent = 'Новый хост'; $('#add-submit').textContent = 'Добавить'; $('#add-error').textContent = ''; syncKind(); $('#add').showModal(); }
+function forecastText(f) {
+  const n = v => Number.isFinite(Number(v)) ? Number(v) : null;
+  if (f.trend === 'stable') return `${n(f.used) ?? '—'}% · стабильно`;
+  if (f.trend !== 'growing' || n(f.eta_full_hours) === null) return `${n(f.used) ?? '—'}% · мало данных для прогноза`;
+  const hrs = n(f.eta_full_hours), eta = hrs < 1 ? 'меньше часа' : hrs < 48 ? `~${Math.round(hrs)} ч` : `~${Math.round(hrs / 24)} дн`;
+  return `${n(f.used)}% · +${n(f.slope_per_hour)}%/ч · заполнится через ${eta}${n(f.r2) < 0.6 ? ' (тренд неустойчивый)' : ''}`;
+}
+// Список «Зависит от»: только существующие серверы, кроме самого себя. Значения — id из snapshot (проверены isId).
+function fillDepends(selfId = null, current = null) {
+  const sel = $('#add-form').elements.depends_on; if (!sel) return;
+  const opts = (state.monitors ?? []).filter(x => x.id !== selfId && isId(x.id)).map(x => h('option', { value: x.id }, clip(x.name, 60)));
+  sel.replaceChildren(h('option', { value: '' }, '— нет —'), ...opts);
+  sel.value = current && opts.some(o => o.value === current) ? current : '';
+}
+function openAdd() { if (demo) return toast('Это демо: войдите, чтобы добавлять хосты.'); editingId = null; $('#add-form').reset(); fillDepends(); $$('#add-form [name=kind]').forEach(r => { r.disabled = false; }); $('#add-title').textContent = 'Новый хост'; $('#add-submit').textContent = 'Добавить'; $('#add-error').textContent = ''; syncKind(); $('#add').showModal(); }
 $('#add-host').addEventListener('click', openAdd);
 // Редактирование: тип проверки менять нельзя (у push-агента сломался бы ключ), секреты не подставляем.
 const EDIT_FIELDS = ['name', 'environment', 'target', 'port', 'interval_seconds', 'failure_threshold', 'cpu_warn', 'ram_warn', 'disk_warn', 'timeout_ms', 'latency_warn_ms', 'expected_status', 'recovery_threshold', 'repeat_minutes'];
@@ -336,6 +428,7 @@ function openEdit(m) {
   if (demo) return toast('Это демо: редактирование недоступно.');
   const f = $('#add-form'); f.reset(); editingId = m.id;
   $$('#add-form [name=kind]').forEach(r => { r.checked = r.value === m.kind; r.disabled = true; });
+  fillDepends(m.id, m.depends_on);
   for (const k of EDIT_FIELDS) if (f.elements[k] && m[k] !== null && m[k] !== undefined) f.elements[k].value = String(m[k]);
   $('#add-title').textContent = `Редактировать · ${clip(m.name, 40)}`; $('#add-submit').textContent = 'Сохранить'; $('#add-error').textContent = '';
   syncKind(); if (m.kind === 'agent') f.elements.agent_token.placeholder = 'оставьте пустым, чтобы не менять';
@@ -346,9 +439,10 @@ $('#add-form').addEventListener('submit', async e => {
   const f = new FormData(e.target), kind = f.get('kind');
   const num = k => Number(f.get(k));
   const payload = { name: f.get('name'), environment: f.get('environment'), target: f.get('target'), interval_seconds: num('interval_seconds'), failure_threshold: num('failure_threshold'),
-    cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes') };
+    cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes'), depends_on: f.get('depends_on') || null };
   if (!editingId) payload.kind = kind;
   if (kind === 'tcp' || kind === 'game') payload.port = num('port');
+  if (kind === 'game') payload.game = gamePayload(f);
   if (kind === 'agent' && f.get('agent_token')) payload.agent_token = f.get('agent_token');
   try {
     if (editingId) {
@@ -409,8 +503,79 @@ $('#gate-form').addEventListener('submit', async e => {
 // Токен не остаётся в DOM после закрытия окна
 $('#gate').addEventListener('close', () => { $('#gate-token').value = ''; $('#gate-new').hidden = true; });
 
+// ── Доступ: роли, токены, сессии (только admin) ─────
+const fmtDate = ts => ts ? new Date(ts).toLocaleDateString('ru-RU') : 'бессрочно';
+async function accessList() {
+  const [tokens, sessions] = await Promise.all([api('/api/access/tokens'), api('/api/access/sessions')]);
+  $('#access-tokens').replaceChildren(...(tokens.length ? tokens.slice(0, 50).map(t => {
+    const b = h('button', { type: 'button', class: 'btn danger-outline' }, 'Отозвать');
+    b.addEventListener('click', () => ask(`Отозвать токен «${clip(t.name, 40)}»? Все его сессии закроются сразу.`, () => act(async () => { if (isId(t.id)) await api(`/api/access/tokens/${t.id}`, { method: 'DELETE' }); await accessList(); }, 'Токен отозван')));
+    return h('li', { class: t.expired ? 'muted' : '' }, h('span', {}, `${clip(t.role, 10)} · ${clip(t.name, 40)}`), h('time', {}, t.expired ? 'истёк' : `до ${fmtDate(t.expires_at)} · ${t.last_used ? `был ${ago(Date.now() - t.last_used)} назад` : 'не использовался'}`), b);
+  }) : [h('li', { class: 'muted' }, 'Токенов пока нет: вход только по ACCESS_KEY.')]));
+  $('#access-sessions').replaceChildren(...sessions.slice(0, 100).map(x => {
+    const b = x.current ? h('span', { class: 'muted' }, 'этот браузер') : h('button', { type: 'button', class: 'btn danger-outline' }, 'Закрыть');
+    if (!x.current) b.addEventListener('click', () => act(async () => { if (isId(x.sid)) await api(`/api/access/sessions/${x.sid}`, { method: 'DELETE' }); await accessList(); }, 'Сессия закрыта'));
+    return h('li', {}, h('span', {}, `${clip(x.role, 10)} · ${clip(x.label, 40)}`), h('time', {}, `${clip(x.ip, 45)} · активна ${ago(Date.now() - x.last_seen)} назад`), b);
+  }));
+}
+$('#open-access').addEventListener('click', async () => {
+  if (demo) return toast('Это демо: войдите, чтобы управлять доступом.');
+  $('#access-new').hidden = true; $('#access-token').value = '';
+  try { await accessList(); $('#access').showModal(); } catch (e) { if (e instanceof AuthError) return showLogin(); toast(e.message, true); }
+});
+$('#access-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    const r = await api('/api/access/tokens', { method: 'POST', body: JSON.stringify({ name: $('#access-name').value, role: $('#access-role').value, days: Number($('#access-days').value) }) });
+    if (!/^sw_[a-f\d]{64}$/.test(String(r.token))) return toast('Сервер вернул токен в неожиданном формате.', true);
+    $('#access-token').value = r.token; $('#access-new').hidden = false; $('#access-name').value = ''; $('#access-token').select();
+    await accessList();
+  } catch (err) { toast(err.message, true); }
+});
+$('#access-revoke-others').addEventListener('click', () => ask('Закрыть все остальные сессии? Все, кроме вас, должны будут войти заново.', () => act(async () => { const r = await api('/api/access/sessions/revoke-others', { method: 'POST' }); toast(`Закрыто сессий: ${Number(r.revoked) || 0}`); await accessList(); })));
+// Токен не остаётся в DOM после закрытия окна
+$('#access').addEventListener('close', () => { $('#access-token').value = ''; $('#access-new').hidden = true; });
+
 // Ключ не должен висеть в DOM после закрытия окна любым способом (Esc тоже).
 $('#key').addEventListener('close', () => { $('#key-value').value = ''; });
+
+// ── Статус-страница ──────────────────────────────────
+// Строки таблицы строятся из snapshot; публичное название по умолчанию пустое — внутреннее имя не подставляем.
+async function statusSummary() {
+  if (demo) return;
+  try {
+    const c = await api('/api/status-page');
+    $('#sp-summary').textContent = c.enabled ? `Включена · сервисов: ${(c.items ?? []).length}` : 'Выключена. Публичная страница для игроков: только то, что вы вынесете на витрину.';
+    $('#sp-link').hidden = !c.enabled;
+  } catch { /* нет прав или нет связи — панель остаётся с подсказкой */ }
+}
+$('#open-status').addEventListener('click', async () => {
+  if (demo) return toast('Это демо: войдите, чтобы настроить статус-страницу.');
+  try {
+    const c = await api('/api/status-page'), f = $('#status-form');
+    f.elements.enabled.checked = Boolean(c.enabled); f.elements.title.value = clip(c.title, 60); f.elements.announcement.value = clip(c.announcement, 280);
+    const byId = new Map((c.items ?? []).map(i => [i.monitor_id, i]));
+    $('#status-rows').replaceChildren(...state.monitors.filter(m => isId(m.id)).map(m => {
+      const it = byId.get(m.id);
+      return h('tr', { 'data-id': m.id },
+        h('td', {}, h('input', { type: 'checkbox', name: 'on', checked: Boolean(it), 'aria-label': `Показать ${clip(m.name, 40)}` })),
+        h('td', {}, clip(m.name, 40)),
+        h('td', {}, h('input', { name: 'label', maxlength: 60, value: it?.label ?? '', placeholder: 'EU #1 · Survival' })),
+        h('td', {}, h('input', { name: 'group', maxlength: 40, value: it?.group ?? '', placeholder: 'Европа' })),
+        h('td', {}, m.kind === 'game' ? h('input', { type: 'checkbox', name: 'players', checked: Boolean(it?.show_players), 'aria-label': 'Показывать онлайн' }) : '—'));
+    }));
+    $('#status-cfg').showModal();
+  } catch (e) { if (e instanceof AuthError) return showLogin(); toast(e.message, true); }
+});
+$('#status-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = $('#status-form');
+  const items = $$('#status-rows tr').filter(tr => tr.querySelector('[name=on]').checked).map(tr => ({ monitor_id: tr.dataset.id, label: tr.querySelector('[name=label]').value, group: tr.querySelector('[name=group]').value, show_players: Boolean(tr.querySelector('[name=players]')?.checked) }));
+  try {
+    await api('/api/status-page', { method: 'PUT', body: JSON.stringify({ enabled: f.elements.enabled.checked, title: f.elements.title.value, announcement: f.elements.announcement.value, items }) });
+    $('#status-cfg').close(); toast('Статус-страница сохранена'); statusSummary();
+  } catch (err) { toast(err.message, true); }
+});
 
 // ── Выбор карточки (как выделение юнита) ────────────
 function select(id) {
@@ -453,6 +618,7 @@ async function openDetail(id, range = detailRange) {
   catch (e) { if (e instanceof AuthError) return showLogin(); return toast(e.message, true); }
   if (seq !== detailSeq) return;
   const mm = detail.monitor ?? m, mt = mm.result?.metrics ?? {};
+  renderHids(detail, mm);
   $('#detail-kind').textContent = `${{ push: 'PUSH-АГЕНТ', agent: 'PULL-АГЕНТ', http: 'HTTP', tcp: 'TCP', game: 'ИГРОВОЙ · A2S' }[mm.kind] ?? 'ПРОВЕРКА'} · ${String(mm.environment ?? '').toUpperCase()}`;
   $('#detail-title').textContent = clip(mm.name, 80);
   $('#detail-sub').textContent = `${LABEL[mm.status] ?? mm.status} · ${clip(mm.result?.detail ?? '', 120)}`;
@@ -463,6 +629,10 @@ async function openDetail(id, range = detailRange) {
     btn('Редактировать · e', () => openEdit(mm)),
     btn(mm.enabled === false ? 'Запустить · p' : 'Пауза · p', () => togglePause(mm)),
     btn(`Техработы · m${mm.maintenance?.mode && mm.maintenance.mode !== 'off' ? ' ●' : ''}`, () => openMaint(mm)),
+    // Пауза только оповещений (как кнопка в Telegram): проверки и инциденты продолжаются
+    isId(mm.id) ? (mm.muted_until > Date.now()
+      ? btn(`🔕 до ${new Date(mm.muted_until).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })} · снять`, () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 0 }) }); }, 'Оповещения снова включены'))
+      : btn('Тишина 1 ч', () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 60 }) }); }, 'Оповещения на паузе 1 ч. Проверки продолжаются.'))) : null,
     mm.kind === 'push' ? btn('Сменить ключ', () => ask(`Выпустить новый ключ для «${clip(mm.name, 60)}»? Старый перестанет работать сразу.`, () => act(async () => { const r = await api(`/api/monitors/${mm.id}/push-key`, { method: 'POST' }); showKey(mm.id, r.push_key); }))) : null,
     // Gate: ссылка несёт только id хоста; адрес и креды Gate берёт из своего каталога и спрашивает подтверждение
     mm.kind === 'push' && isId(mm.id) ? btn('SSH в Gate', () => openGate('ssh', mm.id)) : null,
@@ -478,15 +648,48 @@ async function openDetail(id, range = detailRange) {
     ['Загрузка', Number.isInteger(mt.uptime_seconds) ? ago(mt.uptime_seconds * 1000) : null], ['Последний пакет', mm.kind === 'push' ? (mm.last_push ? `${ago(Date.now() - mm.last_push)} назад` : 'ещё нет') : null],
     ['Интервал', `${Number(mm.interval_seconds) || '—'} с · тревога после ${Number(mm.failure_threshold) || '—'} ошибок`], ['Пороги', `CPU ${mm.cpu_warn}% · RAM ${mm.ram_warn}% · диск ${mm.disk_warn}%`],
     ['Техработы', maintText(mm.maintenance)],
-    ...(mt.game ? [['Сервер', clip(mt.game.name, 80)], ['Игра', clip(mt.game.game, 64)], ['Карта', clip(mt.game.map, 64)], ['Игроки', `${mt.game.players}/${mt.game.max_players}${mt.game.bots ? ` (ботов ${mt.game.bots})` : ''}`], ['Пароль / VAC', `${mt.game.password ? 'да' : 'нет'} / ${mt.game.vac ? 'да' : 'нет'}`], ['Адрес', `${clip(mm.target, 60)}:${Number(mm.port)}`]] : []),
+    // Прогноз заполнения: числа с сервера, в DOM — только textContent
+    ...(Array.isArray(mm.forecast) ? mm.forecast.slice(0, 8).map(f => [`Прогноз ${clip(f.mount, 30)}`, forecastText(f)]) : []),
+    ...(mt.game ? [['Сервер', clip(mt.game.name, 80)], ['Игра', clip(mt.game.game, 64)], ['Карта', clip(mt.game.map, 64)], ['Игроки', `${mt.game.players}/${mt.game.max_players}${mt.game.bots ? ` (ботов ${mt.game.bots})` : ''}`], ['Пароль / VAC', `${mt.game.password ? 'да' : 'нет'} / ${mt.game.vac ? 'да' : 'нет'}`], ['Адрес', `${clip(mm.target, 60)}:${Number(mm.port)}`], ['Снимок при просадке', mt.game.snapshot ? clip(mt.game.snapshot, 160) : null]] : []),
     ...(Array.isArray(mt.disks) ? mt.disks.slice(0, 32).map(d => [`Том ${clip(d.mount, 40)}`, `${pct(d.used) ?? '—'}%${typeof d.total_gb === 'number' ? ` из ${Math.round(d.total_gb)} ГБ` : ''}`]) : []),
     ...(Array.isArray(mt.services) ? mt.services.slice(0, 64).map(sv => [`Служба ${clip(sv.name, 40)}`, clip(sv.status ?? sv.state, 20)]) : [])
   ].filter(([, v]) => v !== null && v !== undefined && v !== '');
-  $('#detail-meta').replaceChildren(...meta.map(([k, v]) => h('li', { class: /^Служба/.test(k) ? (RUNNING.has(String(v).toLowerCase()) ? 'ok' : 'crit') : '' }, h('span', {}, k), h('b', {}, String(v)))));
+  const soon = new Set((mm.forecast ?? []).filter(f => f.trend === 'growing' && f.eta_full_hours <= 48).map(f => `Прогноз ${clip(f.mount, 30)}`));
+  $('#detail-meta').replaceChildren(...meta.map(([k, v]) => h('li', { class: /^Служба/.test(k) ? (RUNNING.has(String(v).toLowerCase()) ? 'ok' : 'crit') : soon.has(k) ? 'crit' : '' }, h('span', {}, k), h('b', {}, String(v)))));
   const checks = Array.isArray(detail.checks) ? detail.checks.slice(0, 15) : [];
   $('#detail-checks').replaceChildren(...(checks.length ? checks.map(c => h('li', { class: c.status === 'down' ? 'crit' : c.status === 'degraded' ? 'warn' : 'ok' },
     h('time', {}, new Date(c.ts).toLocaleTimeString('ru-RU')), h('span', {}, clip(c.detail, 80)), h('b', {}, c.latency != null && mm.kind !== 'push' ? `${Math.round(c.latency)} мс` : ''))) : [h('li', { class: 'muted' }, 'Проверок ещё не было.')]));
+  gamePanel(mm, seq);
   if (!$('#detail').open) $('#detail').showModal();
+}
+// Игровой SDK: онлайн, матчмейкинг, «карта» игроков по регионам, топ крэшей, ключи
+async function gamePanel(mm, seq) {
+  const box = $('#detail-game'), body = $('#detail-game-body');
+  box.hidden = mm.kind !== 'game' || demo;
+  if (box.hidden) return body.replaceChildren();
+  let t, keys;
+  try { [t, keys] = await Promise.all([api(`/api/game/${encodeURIComponent(mm.id)}/telemetry`), api(`/api/game/${encodeURIComponent(mm.id)}/keys`)]); }
+  catch (e) { return body.replaceChildren(h('p', { class: 'muted' }, e instanceof AuthError ? 'Нужен вход.' : clip(e.message, 120))); }
+  if (seq !== detailSeq) return;
+  const parts = [];
+  const l = t.latest;
+  if (l) {
+    const mmText = l.matchmaking ? `очередь ${Number(l.matchmaking.queue) || 0} · ожидание p50 ${Math.round((Number(l.matchmaking.wait_ms_p50) || 0) / 1000)} с / p95 ${Math.round((Number(l.matchmaking.wait_ms_p95) || 0) / 1000)} с` : 'нет данных';
+    parts.push(h('ul', { class: 'kv' }, h('li', {}, h('span', {}, 'Онлайн (CCU)'), h('b', {}, String(Number(l.ccu) || 0))), h('li', {}, h('span', {}, 'Матчмейкинг'), h('b', {}, mmText)), h('li', {}, h('span', {}, 'Обновлено'), h('b', {}, `${ago(Date.now() - l.ts)} назад`))));
+    const regions = (Array.isArray(l.regions) ? l.regions : []).slice().sort((a, b) => b.players - a.players).slice(0, 16);
+    const max = Math.max(1, ...regions.map(r => Number(r.players) || 0));
+    parts.push(h('ol', { class: 'regions', 'aria-label': 'Игроки по регионам' }, ...regions.map(r => { const bar = h('i'); bar.style.setProperty('--v', `${Math.round(100 * (Number(r.players) || 0) / max)}%`); return h('li', {}, h('span', {}, clip(r.region, 20)), bar, h('b', {}, `${Number(r.players) || 0} · ${r.ping_ms_p50 != null ? `${Number(r.ping_ms_p50)} мс` : '—'}`)); })));
+  } else parts.push(h('p', { class: 'muted' }, 'SDK сервера игры ещё не присылал данные. Инструкция: docs/game-sdk.md'));
+  const crashes = Array.isArray(t.crashes) ? t.crashes.slice(0, 8) : [];
+  if (crashes.length) parts.push(h('ol', { class: 'checks', 'aria-label': 'Крэши клиента' }, ...crashes.map(c => h('li', { class: 'crit' }, h('time', {}, new Date(c.last_seen).toLocaleTimeString('ru-RU')), h('span', {}, `${clip(c.sample?.type, 40)} · ${clip(c.sample?.platform, 10)} ${clip(c.sample?.version, 16)}`), h('b', {}, `×${Number(c.count) || 0}`)))));
+  const issue = h('button', { type: 'button', class: 'btn' }, keys.configured ? 'Перевыпустить ключи SDK' : 'Выпустить ключи SDK');
+  issue.addEventListener('click', () => ask(keys.configured ? 'Перевыпустить ключи SDK? Старые перестанут работать сразу.' : 'Выпустить ключи SDK для этого сервера?', () => act(async () => {
+    const k = await api(`/api/game/${encodeURIComponent(mm.id)}/keys`, { method: 'POST' });
+    const field = (label, value) => h('label', {}, label, h('input', { readonly: '', value: String(value) }));
+    body.append(h('div', { class: 'sdk-keys' }, h('p', { class: 'hint' }, 'Серверный ключ показывается один раз: только в конфиг выделенного сервера, никогда в клиентский билд.'), field('Серверный ключ (секрет)', k.server_key), field('Клиентский ключ (публичный, только крэши)', k.client_key), field('ID', mm.id)));
+  })));
+  parts.push(h('div', { class: 'detail-actions' }, issue, keys.configured ? h('small', { class: 'muted' }, `Клиентский ключ: ${clip(keys.client_key, 40)}`) : null));
+  body.replaceChildren(...parts.filter(Boolean));
 }
 $('#detail').addEventListener('click', e => { const b = e.target.closest('button[data-range]'); if (b && detailId) openDetail(detailId, b.dataset.range); });
 $('#detail').addEventListener('close', () => { detailId = null; const u = $$('.unit').find(x => x.dataset.id === selected); u?.focus({ preventScroll: true }); });
@@ -681,4 +884,4 @@ function demoData() {
   };
 }
 
-load();
+load().then(statusSummary);

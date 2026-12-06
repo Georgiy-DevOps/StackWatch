@@ -22,7 +22,9 @@
       <button class="ghost" id="tv" type="button" aria-pressed="false" title="TV-режим для второго монитора (клавиша t)">TV</button>
       <button class="ghost" id="sound" type="button" aria-pressed="false" title="Звук и мигание вкладки при новом сбое">Звук: выкл</button>
       <button class="cmd" id="open-palette" type="button" aria-keyshortcuts="Control+K /"><span>Поиск хостов</span><kbd>/</kbd></button>
-      <button class="ghost" id="open-gate" type="button" title="Токены для десктоп-клиента Gate (SSH и рабочий стол)">Gate</button>
+      <button class="ghost" id="open-gate" type="button" title="Токены для десктоп-клиента Gate (SSH и рабочий стол)" data-role="admin">Gate</button>
+      <button class="ghost" id="open-access" type="button" title="Роли, токены доступа и активные сессии" data-role="admin">Доступ</button>
+      <span class="role-badge" id="role-badge" hidden></span>
       <a class="ghost" href="/classic" title="Классический интерфейс">Классика</a>
       <button class="ghost" id="logout" type="button" hidden>Выйти</button>
     </div>
@@ -35,8 +37,8 @@
       <div class="section-head">
         <h1 id="units-title">Хосты</h1>
         <div class="toolbar">
-          <button class="btn" id="check-all" type="button">Проверить все</button>
-          <button class="btn primary" id="add-host" type="button">+ Хост</button>
+          <button class="btn" id="check-all" type="button" data-role="operator">Проверить все</button>
+          <button class="btn primary" id="add-host" type="button" data-role="admin">+ Хост</button>
         </div>
         <div class="filters" role="group" aria-label="Фильтр">
           <button type="button" data-filter="all" aria-pressed="true">Все</button>
@@ -72,6 +74,11 @@
         <h2 id="game-title">Игровые серверы</h2>
         <ul class="game-list" id="games"></ul>
       </section>
+      <section class="panel" aria-labelledby="sp-title">
+        <h2 id="sp-title">Статус-страница</h2>
+        <p class="muted" id="sp-summary">Публичная страница для игроков: только то, что вы вынесете на витрину.</p>
+        <div class="sp-actions"><button class="btn" id="open-status" type="button">Настроить</button><a class="btn" id="sp-link" href="/status" target="_blank" rel="noopener" hidden>Открыть</a></div>
+      </section>
     </aside>
   </main>
 
@@ -81,7 +88,7 @@
   <dialog id="login" aria-labelledby="login-title">
     <form id="login-form" class="form" novalidate>
       <h2 id="login-title">Вход в StackWatch</h2>
-      <label>Ключ доступа<input id="login-key" type="password" autocomplete="current-password" required maxlength="512"></label>
+      <label>Ключ доступа или токен sw_…<input id="login-key" type="password" autocomplete="current-password" required maxlength="512"></label>
       <p class="form-error" id="login-error" role="alert"></p>
       <div class="form-actions"><button type="button" class="btn" id="login-demo">Показать демо</button><button class="btn primary" type="submit">Войти</button></div>
     </form>
@@ -116,6 +123,23 @@
           <label id="f-status">HTTP-код<input name="expected_status" type="number" min="100" max="599" value="200"></label>
           <label>Успехов до восстановления<input name="recovery_threshold" type="number" min="1" max="10" value="2"></label>
           <label>Напоминание, мин (0 — нет)<input name="repeat_minutes" type="number" min="0" max="1440" value="30"></label>
+          <label class="wide">Зависит от (сбои придут одной сводкой)<select name="depends_on"><option value="">— нет —</option></select></label>
+        </div>
+      </details>
+      <!-- Игровая телеметрия: пароль RCON не вводится в панели — только имя переменной окружения на хабе -->
+      <details class="more" id="f-game" hidden><summary>Тикрейт и проверка входа</summary>
+        <div class="grid2">
+          <label>Источник тикрейта<select name="g_tick_source"><option value="off">нет</option><option value="exporter">Prometheus-экспортер</option><option value="rcon">RCON (Source / Minecraft)</option></select></label>
+          <label>Минимальный тикрейт (0 — не тревожить)<input name="g_tick_warn" type="number" min="0" max="1000" value="0"></label>
+          <label class="wide g-exporter">URL экспортера<input name="g_exporter_url" maxlength="2048" placeholder="http://10.0.0.5:9137/metrics"></label>
+          <label class="wide g-exporter">Метрика<input name="g_exporter_metric" maxlength="128" placeholder="srcds_tickrate"></label>
+          <label class="g-rcon">Порт RCON<input name="g_rcon_port" type="number" min="1" max="65535" value="27015"></label>
+          <label class="g-rcon">Команда<select name="g_rcon_command"><option value="stats">stats (Source: FPS)</option><option value="tps">tps (Paper/Spigot)</option></select></label>
+          <label class="wide g-rcon">Переменная с паролем на хабе<input name="g_rcon_password_env" maxlength="45" placeholder="RCON_EU1" autocomplete="off"></label>
+          <p class="hint wide g-rcon">RCON — полный доступ к серверу и идёт открытым текстом. Хаб шлёт только фиксированную команду, но включайте его лишь в приватной сети или VPN. Пароль положите в .env хаба (RCON_EU1=…), в базу он не попадает.</p>
+          <label class="wide">Хост сервера (push-агент) — для снимка процессов при просадке тикрейта<select name="g_host_monitor_id"><option value="">не связан</option></select></label>
+          <label class="inline wide"><input type="checkbox" name="g_join_check"> Проверка входа: A2S_PLAYER, свободные слоты, нет пароля</label>
+          <label class="inline wide"><input type="checkbox" name="g_expect_password"> Пароль на сервере — это нормально (закрытый сервер)</label>
         </div>
       </details>
       <p class="form-error" id="add-error" role="alert"></p>
@@ -152,6 +176,29 @@
     </form>
   </dialog>
 
+  <!-- Роли и сессии: токен показывается один раз, в базе — только SHA-256 -->
+  <dialog id="access" aria-labelledby="access-title">
+    <form class="form" id="access-form">
+      <div class="dialog-head"><h2 id="access-title">Доступ · роли и сессии</h2><button type="button" class="x" data-close="access" aria-label="Закрыть">×</button></div>
+      <p class="hint">viewer — только смотрит. operator — проверяет, принимает инциденты, ставит паузу и техработы. admin — всё остальное. ACCESS_KEY всегда даёт admin: храните его как аварийный ключ.</p>
+      <h3>Токены</h3>
+      <ul class="checks" id="access-tokens"></ul>
+      <div class="access-new-row">
+        <label>Кому<input id="access-name" maxlength="64" placeholder="Дежурный Пётр" autocomplete="off"></label>
+        <label>Роль<select id="access-role"><option value="viewer">viewer</option><option value="operator" selected>operator</option><option value="admin">admin</option></select></label>
+        <label>Срок, дней<input id="access-days" type="number" min="0" max="365" value="90"></label>
+        <button class="btn primary" type="submit">Выпустить</button>
+      </div>
+      <div id="access-new" hidden>
+        <p class="warn-note">Токен показывается один раз. Передайте его человеку защищённым каналом: им входят в панель вместо ACCESS_KEY или шлют в заголовке Authorization: Bearer.</p>
+        <label>Токен<span class="copy-row"><input id="access-token" readonly><button type="button" class="btn" data-copy="access-token">Копировать</button></span></label>
+      </div>
+      <h3>Активные сессии</h3>
+      <ul class="checks" id="access-sessions"></ul>
+      <div class="form-actions"><button type="button" class="btn danger-outline" id="access-revoke-others">Выйти везде, кроме этого браузера</button><button type="button" class="btn primary" data-close="access">Готово</button></div>
+    </form>
+  </dialog>
+
   <dialog id="confirm" aria-labelledby="confirm-title">
     <div class="form">
       <h2 id="confirm-title">Подтвердите</h2>
@@ -168,7 +215,22 @@
       <div class="ranges" role="group" aria-label="Период"><button type="button" data-range="1h" aria-pressed="true">1 ч</button><button type="button" data-range="24h" aria-pressed="false">24 ч</button><button type="button" data-range="7d" aria-pressed="false">7 дн.</button></div>
       <div class="charts" id="detail-charts"></div>
       <div class="detail-cols"><section><h3>Хост</h3><ul class="kv" id="detail-meta"></ul></section><section><h3>Последние проверки</h3><ol class="checks" id="detail-checks"></ol></section></div>
+      <section class="detail-hids" id="detail-hids" hidden><h3>Целостность и CVE</h3><ul class="kv" id="detail-hids-list"></ul></section>
+      <section class="detail-game" id="detail-game" hidden><h3>Игроки · SDK</h3><div id="detail-game-body"></div></section>
     </div>
+  </dialog>
+
+  <!-- Статус-страница: allowlist сервисов с публичными именами. Внутренние имена и адреса наружу не уходят. -->
+  <dialog id="status-cfg" class="wide-dialog" aria-labelledby="status-cfg-title">
+    <form class="form" id="status-form">
+      <div class="dialog-head"><h2 id="status-cfg-title">Статус-страница</h2><button type="button" class="x" data-close="status-cfg" aria-label="Закрыть">×</button></div>
+      <p class="hint">Наружу видно только публичное название, статус, аптайм и, если включить, онлайн игроков. Имя хоста, адрес, ошибки и метрики не публикуются. Отдельный домен: STATUS_HOST.</p>
+      <label class="inline"><input type="checkbox" name="enabled"> Страница включена</label>
+      <label>Заголовок<input name="title" maxlength="60" placeholder="Статус серверов"></label>
+      <label>Объявление (необязательно)<input name="announcement" maxlength="280" placeholder="Сегодня в 03:00 МСК — обновление карты"></label>
+      <table class="sp-table"><thead><tr><th>На витрине</th><th>Хост (видите только вы)</th><th>Публичное название</th><th>Группа</th><th>Онлайн</th></tr></thead><tbody id="status-rows"></tbody></table>
+      <div class="form-actions"><button type="button" class="btn" data-close="status-cfg">Отмена</button><button class="btn primary" type="submit">Сохранить</button></div>
+    </form>
   </dialog>
 
   <dialog id="maint" aria-labelledby="maint-title">
