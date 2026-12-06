@@ -208,6 +208,7 @@ function hostDetails(m) {
 // Ключ push-агента и команды установки. Только textContent: ничего из ответа не попадает в HTML.
 function showPushKey(id, key) {
   const origin = data?.settings?.origin ?? location.origin;
+  $('#push-id').value = id; // ID спрашивает установщик; это не секрет
   $('#push-key').value = key;
   $('#install-linux').textContent = `curl -fsSL --proto '=https' ${origin}/install/linux.sh -o install.sh\nsudo bash install.sh --url ${origin} --id ${id}`;
   $('#install-windows').textContent = `iwr ${origin}/install/windows.ps1 -OutFile install.ps1\npowershell -ExecutionPolicy Bypass -File .\\install.ps1 -Url ${origin} -Id ${id}`;

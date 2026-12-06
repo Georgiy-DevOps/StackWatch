@@ -461,13 +461,17 @@ $('#add-form').addEventListener('submit', async e => {
 });
 
 // Ключ и команды установки: проверяем формат, вставляем только как текст.
+// key = null — только ID и команды (из окна хоста): ключ повторно не показывается, он хранится на хосте.
 function showKey(id, key) {
-  if (!isId(id) || !/^[a-f\d]{64}$/.test(String(key))) return toast('Сервер вернул ключ в неожиданном формате.', true);
+  if (!isId(id) || (key !== null && !/^[a-f\d]{64}$/.test(String(key)))) return toast('Сервер вернул ключ в неожиданном формате.', true);
   const origin = /^https?:\/\/[^\s'"`;|&$\\]+$/.test(state?.settings?.origin ?? '') ? state.settings.origin : location.origin;
-  $('#key-value').value = key;
+  $('#key-title').textContent = key ? 'Ключ push-агента' : 'Установка агента';
+  $('#key-secret').hidden = !key; $('#key-nokey').hidden = Boolean(key);
+  $('#key-id').value = id;
+  $('#key-value').value = key ?? '';
   $('#key-linux').textContent = `curl -fsSL --proto '=https' ${origin}/install/linux.sh -o install.sh\nsudo bash install.sh --url ${origin} --id ${id}`;
   $('#key-windows').textContent = `iwr ${origin}/install/windows.ps1 -OutFile install.ps1\npowershell -ExecutionPolicy Bypass -File .\\install.ps1 -Url ${origin} -Id ${id}`;
-  $('#key').showModal(); $('#key-value').select();
+  $('#key').showModal(); (key ? $('#key-value') : $('#key-id')).select();
 }
 document.addEventListener('click', async e => {
   const close = e.target.closest('[data-close]'); if (close) $(`#${close.dataset.close}`)?.close();
@@ -540,7 +544,7 @@ $('#access-revoke-others').addEventListener('click', () => ask('Закрыть �
 $('#access').addEventListener('close', () => { $('#access-token').value = ''; $('#access-new').hidden = true; });
 
 // Ключ не должен висеть в DOM после закрытия окна любым способом (Esc тоже).
-$('#key').addEventListener('close', () => { $('#key-value').value = ''; });
+$('#key').addEventListener('close', () => { $('#key-value').value = ''; $('#key-id').value = ''; });
 
 // ── Статус-страница ──────────────────────────────────
 // Строки таблицы строятся из snapshot; публичное название по умолчанию пустое — внутреннее имя не подставляем.
@@ -638,6 +642,7 @@ async function openDetail(id, range = detailRange) {
       : btn('Тишина 1 ч', () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 60 }) }); }, 'Оповещения на паузе 1 ч. Проверки продолжаются.'))) : null,
     // Runbooks: имена объявил сам хост (его локальный allowlist); запуск — operator, с подтверждением и аудитом
     ...(mm.kind === 'push' && allowed('operator') && Array.isArray(mt.runbooks) ? mt.runbooks.filter(n => /^[a-z0-9][a-z0-9_-]{0,47}$/.test(n)).slice(0, 8).map(n => btn(`▶ ${n}`, () => ask(`Выполнить «${n}» на «${clip(mm.name, 60)}»? Действие уйдёт агенту при следующей связи и попадёт в журнал аудита.`, () => act(async () => { await api(`/api/monitors/${mm.id}/runbooks/${n}`, { method: 'POST', body: JSON.stringify({ confirm: n }) }); }, `«${n}» отправлен агенту, результат — в журнале`)), 'warn-outline')) : []),
+    mm.kind === 'push' && isId(mm.id) ? btn('Установка агента', () => showKey(mm.id, null)) : null,
     mm.kind === 'push' ? btn('Сменить ключ', () => ask(`Выпустить новый ключ для «${clip(mm.name, 60)}»? Старый перестанет работать сразу.`, () => act(async () => { const r = await api(`/api/monitors/${mm.id}/push-key`, { method: 'POST' }); showKey(mm.id, r.push_key); }))) : null,
     // Gate: ссылка несёт только id хоста; адрес и креды Gate берёт из своего каталога и спрашивает подтверждение
     mm.kind === 'push' && isId(mm.id) ? btn('SSH в Gate', () => openGate('ssh', mm.id)) : null,
@@ -649,6 +654,8 @@ async function openDetail(id, range = detailRange) {
   $('#detail-charts').replaceChildren(...(charts.length ? charts.map(c => chart(pts, ...c)) : [h('p', { class: 'muted' }, 'Пока нет данных за этот период.')]));
   // Метаданные хоста и полный список служб/томов
   const meta = [
+    // ID проверки нужен установщику агента (--id); это не секрет
+    ['ID проверки', mm.kind === 'push' && isId(mm.id) ? mm.id : null],
     ['Хост', [mt.hostname, mt.os].filter(Boolean).join(' · ')], ['Версия агента', mt.agent_version], ['Load 1/5/15', Array.isArray(mt.load) ? mt.load.map(Number).join(' / ') : null],
     ['Загрузка', Number.isInteger(mt.uptime_seconds) ? ago(mt.uptime_seconds * 1000) : null], ['Последний пакет', mm.kind === 'push' ? (mm.last_push ? `${ago(Date.now() - mm.last_push)} назад` : 'ещё нет') : null],
     ['Интервал', `${Number(mm.interval_seconds) || '—'} с · тревога после ${Number(mm.failure_threshold) || '—'} ошибок`], ['Пороги', `CPU ${mm.cpu_warn}% · RAM ${mm.ram_warn}% · диск ${mm.disk_warn}%`],

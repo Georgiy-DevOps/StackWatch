@@ -151,9 +151,14 @@
   <dialog id="key" aria-labelledby="key-title">
     <div class="form">
       <div class="dialog-head"><h2 id="key-title">Ключ push-агента</h2><button type="button" class="x" data-close="key" aria-label="Закрыть">×</button></div>
-      <p class="warn-note">Ключ показывается один раз и хранится только на сервере и хосте. Не отправляйте его в чаты и тикеты. Если ключ утёк, смените его на карточке хоста.</p>
-      <label>Ключ<span class="copy-row"><input id="key-value" readonly><button type="button" class="btn" data-copy="key-value">Копировать</button></span></label>
-      <p class="hint">Linux (Ubuntu 24.04), от root:</p>
+      <!-- ID проверки — не секрет (без ключа он ничего не даёт), его спрашивает установщик -->
+      <label>ID проверки<span class="copy-row"><input id="key-id" readonly><button type="button" class="btn" data-copy="key-id">Копировать</button></span></label>
+      <div id="key-secret">
+        <p class="warn-note">Ключ показывается один раз и хранится только на сервере и хосте. Не отправляйте его в чаты и тикеты. Если ключ утёк, смените его на карточке хоста.</p>
+        <label>Ключ<span class="copy-row"><input id="key-value" readonly><button type="button" class="btn" data-copy="key-value">Копировать</button></span></label>
+      </div>
+      <p class="hint" id="key-nokey" hidden>Ключ здесь не показывается: он хранится только на хосте. Потеряли — нажмите «Сменить ключ» в окне хоста.</p>
+      <p class="hint">Установщик спросит ключ сам, ввод скрыт. Linux (Ubuntu 24.04), от root:</p>
       <pre id="key-linux"></pre>
       <p class="hint">Windows 11, PowerShell от администратора:</p>
       <pre id="key-windows"></pre>
