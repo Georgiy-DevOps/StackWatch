@@ -1,6 +1,6 @@
 // Подпись релиза агента. Ключ подписи НЕ должен лежать на хабе и в репозитории.
 //   node deploy/release/sign.mjs keygen <каталог-вне-репозитория>   # один раз
-//   node deploy/release/sign.mjs sign <release.key>                 # после каждого изменения agent.mjs
+//   node deploy/release/sign.mjs sign <release.key>                 # ручная подпись (обычно это делает CI по тегу)
 //   node deploy/release/sign.mjs verify                             # то же делает CI
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -40,6 +40,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
       console.log(`Подписано: ${trusted}`); verifyRelease();
     } else if (cmd === 'verify') {
       if (!existsSync(paths.pub)) { console.log('Публичного ключа нет — подпись ещё не настроена, пропускаю.'); process.exit(0); }
+      // Подпись делает CI при выпуске тега (release.yml), в репозитории её может не быть
+      if (!existsSync(paths.sig)) { console.log('agent.mjs.minisig нет в репозитории — агент подписывает CI при релизе (docs/releases.md).'); process.exit(0); }
       console.log('Подпись верна:', verifyRelease());
     } else throw Error('Команды: keygen <каталог> | sign <ключ> | verify');
   } catch (e) { console.error(e.message); process.exit(1); }
