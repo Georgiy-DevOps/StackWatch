@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Статус серверов</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/status/style.css">
+  <!-- Публичная страница: ни cookie, ни API админки. Данные — только /status.json, вывод — только textContent. -->
+  <script src="/status/app.js" defer></script>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <h1 id="title">Статус серверов</h1>
+      <div class="overall" id="overall" data-status="unknown"><span class="dot"></span><strong id="overall-text">Загружаем…</strong></div>
+      <p class="announce" id="announce" hidden></p>
+    </header>
+    <section id="services" aria-label="Сервисы"></section>
+    <section class="incidents" aria-labelledby="inc-title">
+      <h2 id="inc-title">Инциденты за 7 дней</h2>
+      <ol id="incidents"></ol>
+    </section>
+    <footer><span id="updated"></span> · обновляется каждые 30 с</footer>
+  </main>
+</body>
+</html>
