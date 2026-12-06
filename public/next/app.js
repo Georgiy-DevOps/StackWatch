@@ -626,6 +626,7 @@ async function openDetail(id, range = detailRange) {
   if (seq !== detailSeq) return;
   const mm = detail.monitor ?? m, mt = mm.result?.metrics ?? {};
   renderHids(detail, mm);
+  renderInventory(mm, seq);
   $('#detail-kind').textContent = `${{ push: 'PUSH-АГЕНТ', agent: 'PULL-АГЕНТ', http: 'HTTP', tcp: 'TCP', game: 'ИГРОВОЙ · A2S' }[mm.kind] ?? 'ПРОВЕРКА'} · ${String(mm.environment ?? '').toUpperCase()}`;
   $('#detail-title').textContent = clip(mm.name, 80);
   $('#detail-sub').textContent = `${LABEL[mm.status] ?? mm.status} · ${clip(mm.result?.detail ?? '', 120)}`;
@@ -705,6 +706,40 @@ async function gamePanel(mm, seq) {
   body.replaceChildren(...parts.filter(Boolean));
 }
 // Журнал хоста: только текст узлов, поиск — слова (синтаксис FTS сервер не принимает)
+// Окно хоста: конфиг сервера (инвентарь от агента). Сначала риски, потом паспорт, потом история.
+// Нет прав (viewer) или старый агент — секция просто скрыта.
+async function renderInventory(mm, seq) {
+  const box = $('#detail-inv');
+  if (mm.kind !== 'push' || demo) { box.hidden = true; return; }
+  let inv;
+  try { inv = await api(`/api/monitors/${encodeURIComponent(mm.id)}/inventory`); } catch { inv = null; }
+  if (seq !== detailSeq) return;
+  const li = (k, v, cls = '') => h('li', { class: cls }, h('span', {}, k), h('b', {}, v));
+  if (!inv?.data) {
+    box.hidden = !inv;
+    $('#detail-inv-list').replaceChildren(li('Нет данных', 'агент 2.4+ присылает конфиг в течение часа после старта', 'warn'));
+    $('#detail-inv-history').replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  const d = inv.data, o = d.os ?? {}, rows = [];
+  for (const r of (Array.isArray(inv.risks) ? inv.risks : [])) rows.push(li(r.level === 'crit' ? 'Риск' : 'Внимание', clip(r.text, 120), r.level === 'crit' ? 'crit' : 'warn'));
+  if (!inv.risks?.length) rows.push(li('Риски в настройках', 'не найдены', 'ok'));
+  rows.push(li('ОС', clip([o.name, o.version, o.build && `сборка ${o.build}`].filter(Boolean).join(' '), 80) || '—'));
+  rows.push(li('Ядро', clip([o.kernel, o.arch, o.virt && o.virt !== 'none' ? o.virt : ''].filter(Boolean).join(' · '), 80) || '—'));
+  rows.push(li('CPU', clip(`${d.cpu?.model ?? '—'} · ${d.cpu?.cores ?? '?'} яд. / ${d.cpu?.threads ?? '?'} пот.`, 100)));
+  const gb = mb => Number.isInteger(mb) ? `${Math.round(mb / 102.4) / 10} ГБ` : '—';
+  rows.push(li('RAM / swap', `${gb(d.memory?.total_mb)} / ${gb(d.memory?.swap_mb)}`));
+  for (const v of (d.volumes ?? []).slice(0, 12)) rows.push(li(`Том ${clip(v.mount, 30)}`, `${clip(v.fs ?? '', 12)} · ${v.size_gb ?? '—'} ГБ`));
+  for (const n of (d.net ?? []).slice(0, 8)) rows.push(li(`Сеть ${clip(n.name, 24)}`, clip((n.addrs ?? []).join(', '), 120)));
+  if (o.timezone) rows.push(li('Часовой пояс', clip(o.timezone, 40)));
+  const riskKeys = new Map((inv.risks ?? []).map(r => [r.key, r.level]));
+  for (const st of (inv.settings ?? [])) rows.push(li(clip(st.label, 40), clip(st.value, 40), riskKeys.get(st.key) ?? ''));
+  rows.push(li('Получено', `${ago(Date.now() - inv.received_at)} назад${inv.changed_at && inv.changed_at !== inv.first_at ? ` · изменён ${ago(Date.now() - inv.changed_at)} назад` : ''}`));
+  $('#detail-inv-list').replaceChildren(...rows);
+  const hist = Array.isArray(inv.history) ? inv.history.slice(0, 15) : [];
+  $('#detail-inv-history').replaceChildren(...(hist.length ? hist.map(e => h('li', { class: 'warn' }, h('time', {}, new Date(e.at).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })), h('span', {}, clip((e.items ?? []).join(' · '), 300)), h('b', {}, ''))) : [h('li', { class: 'muted' }, 'Изменений не было с первого снимка.')]));
+}
 let logsHost = null;
 async function logsFor(mm, q, priority) {
   const box = $('#detail-logs'); box.hidden = mm.kind !== 'push' || demo;
