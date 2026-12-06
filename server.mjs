@@ -14,6 +14,7 @@ import { StatusPage } from './lib/statuspage.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
 import { TelegramBot, parseAllowedUsers } from './lib/telegram.mjs';
 import { Mtls, normalizeFingerprint } from './lib/mtls.mjs';
+import { HubMetrics, startHeartbeat } from './lib/hubmetrics.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 import { AccessTokens, Sessions, can, limitFields, requiredRole, TOKEN_RE } from './lib/access.mjs';
 
@@ -82,7 +83,14 @@ export async function createApp(options = {}) {
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender, bot, forecastAlertHours });
   // mTLS для агентов (lib/mtls.mjs): отдельный порт, по умолчанию выключен
   const mtls = options.mtls instanceof Mtls ? options.mtls : new Mtls(store, { mode: options.mtlsMode ?? process.env.MTLS_MODE ?? 'off', port: options.mtlsPort ?? process.env.MTLS_PORT, cert: options.mtlsCert ?? process.env.MTLS_CERT, key: options.mtlsKey ?? process.env.MTLS_KEY, ca: options.mtlsCa ?? process.env.MTLS_CA });
+  // Метрики самого хаба (/metrics) и предупреждения для наблюдателя (lib/hubmetrics.mjs)
+  const hubMetrics = new HubMetrics(store, database, { backups, dbWarnBytes: (Number(process.env.DB_WARN_MB) || 1024) * 1048576 });
   const startedAt = Date.now();
+  // Исправность хаба: общая для /healthz и heartbeat
+  const health = (now = Date.now()) => {
+    const overdue = store.all().filter(m => m.enabled && !inMaintenance(m, now) && now - (store.state(m.id).last_checked ?? m.created_at) > Math.max(120000, m.interval_seconds * 4000 + m.timeout_ms)).length;
+    return { ok: engine.running && now - (engine.lastTick ?? 0) < 15000 && !engine.lastError && overdue === 0, overdue };
+  };
   let origin;
   const failures = new Map();
   // Публичная статус-страница. STATUS_HOST (например status.example.com) — отдельное имя, на котором
@@ -176,6 +184,7 @@ export async function createApp(options = {}) {
         return res.end(method === 'HEAD' ? undefined : content);
       }
       if (onStatusHost) throw new InputError('Не найдено.', 404);
+      if (url.pathname.startsWith('/api/ingest/')) { const t0 = process.hrtime.bigint(); res.once('finish', () => hubMetrics.observeIngest(res.statusCode, Number(process.hrtime.bigint() - t0) / 1e9)); }
       // Приём от push-агентов. Идёт ДО проверки Origin и cookie: агент не браузер,
       // он аутентифицируется подписью HMAC своим персональным ключом (lib/ingest.mjs).
       const ingest = url.pathname.match(/^\/api\/ingest\/([a-f\d-]{36})$/);
@@ -218,11 +227,14 @@ export async function createApp(options = {}) {
       if (!['GET', 'HEAD'].includes(method) && req.headers.origin !== origin && !bearerToken(req)) throw new InputError('Запрос разрешён только из этой панели.', 403);
       if (url.pathname === '/healthz' && method === 'GET') {
         if (!equal(req.headers.authorization ?? '', `Bearer ${healthToken}`)) throw new InputError('Требуется ключ наблюдателя.', 401);
-        const now = Date.now();
-        const overdue = store.all().filter(m => m.enabled && !inMaintenance(m, now) && now - (store.state(m.id).last_checked ?? m.created_at) > Math.max(120000, m.interval_seconds * 4000 + m.timeout_ms)).length;
-        const ok = engine.running && now - (engine.lastTick ?? 0) < 15000 && !engine.lastError && overdue === 0;
+        const now = Date.now(), { ok, overdue } = health(now);
         if (req.headers['x-pulsewatch-observer'] === 'watchdog') store.setSetting('watchdog_last_seen', now);
-        return json(res, ok ? 200 : 503, { service: 'pulsewatch', version: '2.0.0', ok, timestamp: now, last_tick: engine.lastTick, overdue });
+        return json(res, ok ? 200 : 503, { service: 'pulsewatch', version: '2.0.0', ok, timestamp: now, last_tick: engine.lastTick, overdue, warnings: hubMetrics.warnings(now), outbox: hubMetrics.outbox(now) });
+      }
+      if (url.pathname === '/metrics' && method === 'GET') {
+        if (!equal(req.headers.authorization ?? '', `Bearer ${healthToken}`)) throw new InputError('Требуется ключ наблюдателя.', 401);
+        res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+        return res.end(hubMetrics.prometheus({ engine }));
       }
       if (url.pathname === '/api/session' && method === 'GET') { const p = principal(req); return json(res, 200, { required: Boolean(accessKey), logged_in: Boolean(p), role: p?.role ?? null }); }
       if (url.pathname === '/api/login' && method === 'POST') {
@@ -362,7 +374,8 @@ export async function createApp(options = {}) {
   await mtls.listen(host, handler);
   origin = publicOrigin || `http://${host === '::1' ? '[::1]' : host}:${server.address().port}`;
   if (options.startEngine !== false) { engine.start(); bot.start(); }
-  return { origin, store, engine, server, notifications, backups, bot, async close() { await bot.stop(); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); await mtls.close(); store.close(); }, mtls };
+  const heartbeat = startHeartbeat({ url: options.heartbeatUrl ?? process.env.HEARTBEAT_URL ?? '', seconds: Number(process.env.HEARTBEAT_SECONDS) || 60, healthy: () => health().ok, fetchImpl: options.heartbeatFetch });
+  return { origin, store, engine, server, notifications, backups, bot, hubMetrics, async close() { await bot.stop(); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); await mtls.close(); heartbeat?.stop(); store.close(); }, mtls };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
