@@ -64,6 +64,9 @@ export async function createApp(options = {}) {
   if (!Number.isInteger(corrWindow) || corrWindow < 0 || corrWindow > 3600) throw Error('CORRELATION_WINDOW_SECONDS must be an integer from 0 to 3600.');
   if (!Number.isInteger(corrStorm) || corrStorm < 0 || corrStorm > 100) throw Error('CORRELATION_STORM_MIN must be an integer from 0 to 100.');
   store.correlation = { ...store.correlation, windowMs: corrWindow * 1000, stormMin: corrStorm };
+  // Прогноз диска: алерт, если том заполнится быстрее чем за N часов (0 — только показ в панели)
+  const forecastAlertHours = Number(options.forecastAlertHours ?? process.env.FORECAST_ALERT_HOURS ?? 48);
+  if (!Number.isInteger(forecastAlertHours) || forecastAlertHours < 0 || forecastAlertHours > 720) throw Error('FORECAST_ALERT_HOURS must be an integer from 0 to 720.');
   const gateTokens = new GateTokens(store);
   // Кнопки дежурного в Telegram. Токен бота — только из env/зашифрованных настроек, в логи не пишется.
   const bot = new TelegramBot(store, notifications, {
@@ -72,7 +75,7 @@ export async function createApp(options = {}) {
     pauseMinutes: Number(options.telegramPauseMinutes ?? process.env.TELEGRAM_PAUSE_MINUTES ?? 60),
     ...(options.telegramFetch ? { fetchImpl: options.telegramFetch } : {})
   });
-  const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender, bot });
+  const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender, bot, forecastAlertHours });
   const startedAt = Date.now();
   let origin;
   const failures = new Map();
