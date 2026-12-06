@@ -396,6 +396,41 @@ function postMtls(target, body, headers, tls) {
   });
 }
 
+// ================= runbooks =================
+// Локальный allowlist: {"restart-nginx": {"restart": "nginx.service"}}. Хаб присылает только имя;
+// юнит знает лишь этот файл. Включается явно AGENT_RUNBOOKS=1 (установщик: --runbooks).
+const RB_NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const RB_UNIT = process.platform === 'win32' ? /^[A-Za-z0-9_.-]{1,64}$/ : /^[A-Za-z0-9@._-]{1,128}\.service$/;
+function loadRunbooks() {
+  if (process.env.AGENT_RUNBOOKS !== '1') return new Map();
+  const file = process.env.AGENT_RUNBOOKS_FILE || (process.env.CREDENTIALS_DIRECTORY ? path.join(process.env.CREDENTIALS_DIRECTORY, 'runbooks') : '');
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')), out = new Map();
+    for (const [name, rb] of Object.entries(raw ?? {})) if (RB_NAME.test(name) && typeof rb?.restart === 'string' && RB_UNIT.test(rb.restart)) out.set(name, rb.restart);
+    return out;
+  } catch (e) { console.error(`Runbooks: не удалось прочитать allowlist (${e.code ?? e.message}).`); return new Map(); }
+}
+const runbookAllow = loadRunbooks(), runbookDone = new Set(), runbookResults = [];
+function runbookCommand(c, key, id) {
+  // Подпись ключом хоста, свежесть 120 с, одноразовость и наличие в локальном allowlist
+  if (!c || !/^[a-f\d-]{36}$/.test(String(c.id)) || !RB_NAME.test(String(c.runbook)) || !Number.isSafeInteger(c.issued_at) || !/^[a-f\d]{64}$/.test(String(c.sig))) return;
+  if (runbookDone.has(c.id) || Math.abs(Date.now() - c.issued_at) > 120000) return;
+  const expected = createHmac('sha256', key).update(`cmd-v1:${id}:${c.id}:${c.runbook}:${c.issued_at}`).digest();
+  if (!timingSafeEqual(expected, Buffer.from(c.sig, 'hex'))) { console.error('Runbooks: команда с неверной подписью отброшена.'); return; }
+  runbookDone.add(c.id); if (runbookDone.size > 200) runbookDone.delete(runbookDone.values().next().value);
+  const unit = runbookAllow.get(c.runbook);
+  if (!unit) { runbookResults.push({ id: c.id, ok: false, code: null, detail: 'Нет в локальном allowlist хоста' }); return; }
+  console.log(`Runbooks: ${c.runbook} → перезапуск ${unit}`);
+  // Без shell: имя юнита — отдельный аргумент; на Windows — через переменную окружения
+  const [file, args, env] = process.platform === 'win32'
+    ? ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Restart-Service -Name $env:SW_RB_UNIT -ErrorAction Stop'], { ...process.env, SW_RB_UNIT: unit }]
+    : ['systemctl', ['restart', '--no-ask-password', '--', unit], process.env];
+  execFile(file, args, { timeout: 60000, env, windowsHide: true }, (err, _out, stderr) => {
+    runbookResults.push({ id: c.id, ok: !err, code: err ? (typeof err.code === 'number' ? err.code : -1) : 0, detail: err ? String(stderr || err.message).slice(0, 200) : `${unit} перезапущен` });
+    if (runbookResults.length > 10) runbookResults.shift();
+  });
+}
+
 async function startPush() {
   const base = new URL(process.env.STACKWATCH_URL);
   const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname);
@@ -413,7 +448,9 @@ async function startPush() {
   async function tick() {
     try {
       const data = await collect(interval);
-      const body = JSON.stringify(data);
+      // Объявляем имена runbooks (не юниты) и отдаём итоги выполненных команд
+      const results = runbookResults.slice(); // удаляем из очереди только после успешной отправки
+      const body = JSON.stringify({ ...data, ...(runbookAllow.size ? { runbooks: [...runbookAllow.keys()] } : {}), ...(results.length ? { runbook_results: results } : {}) });
       // Строго растущий timestamp: сервер отбрасывает повторы и пакеты «из прошлого»
       const ts = String(Math.max(Date.now(), lastTs + 1)); lastTs = Number(ts);
       const hash = createHash('sha256').update(body).digest('hex');
@@ -425,6 +462,8 @@ async function startPush() {
         // Интервал задаёт сервер (в пределах), чтобы менять его из панели без захода на хост
         if (Number.isInteger(reply.interval_seconds)) interval = Math.max(10, Math.min(3600, reply.interval_seconds));
         if (data.packages) pkgSent = { digest: data.packages.digest, at: Date.now() };
+        runbookResults.splice(0, results.length);
+        if (reply.command) runbookCommand(reply.command, key, id);
         if (failures) console.log('Связь с сервером восстановлена.');
         failures = 0;
       } else {

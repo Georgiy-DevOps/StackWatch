@@ -633,6 +633,8 @@ async function openDetail(id, range = detailRange) {
     isId(mm.id) ? (mm.muted_until > Date.now()
       ? btn(`🔕 до ${new Date(mm.muted_until).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })} · снять`, () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 0 }) }); }, 'Оповещения снова включены'))
       : btn('Тишина 1 ч', () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 60 }) }); }, 'Оповещения на паузе 1 ч. Проверки продолжаются.'))) : null,
+    // Runbooks: имена объявил сам хост (его локальный allowlist); запуск — operator, с подтверждением и аудитом
+    ...(mm.kind === 'push' && allowed('operator') && Array.isArray(mt.runbooks) ? mt.runbooks.filter(n => /^[a-z0-9][a-z0-9_-]{0,47}$/.test(n)).slice(0, 8).map(n => btn(`▶ ${n}`, () => ask(`Выполнить «${n}» на «${clip(mm.name, 60)}»? Действие уйдёт агенту при следующей связи и попадёт в журнал аудита.`, () => act(async () => { await api(`/api/monitors/${mm.id}/runbooks/${n}`, { method: 'POST', body: JSON.stringify({ confirm: n }) }); }, `«${n}» отправлен агенту, результат — в журнале`)), 'warn-outline')) : []),
     mm.kind === 'push' ? btn('Сменить ключ', () => ask(`Выпустить новый ключ для «${clip(mm.name, 60)}»? Старый перестанет работать сразу.`, () => act(async () => { const r = await api(`/api/monitors/${mm.id}/push-key`, { method: 'POST' }); showKey(mm.id, r.push_key); }))) : null,
     // Gate: ссылка несёт только id хоста; адрес и креды Gate берёт из своего каталога и спрашивает подтверждение
     mm.kind === 'push' && isId(mm.id) ? btn('SSH в Gate', () => openGate('ssh', mm.id)) : null,
