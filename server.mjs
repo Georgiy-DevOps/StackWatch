@@ -10,6 +10,7 @@ import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
+import { HostLogs } from './lib/logs.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -59,6 +60,8 @@ export async function createApp(options = {}) {
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
   const gateTokens = new GateTokens(store);
+  // Журнал хостов с поиском (lib/logs.mjs)
+  const hostLogs = new HostLogs(store);
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
   const startedAt = Date.now();
   let origin;
@@ -125,6 +128,8 @@ export async function createApp(options = {}) {
         const ts = verify({ key: m.push_key, monitorId: m.id, timestamp: req.headers['x-stackwatch-timestamp'], signature: req.headers['x-stackwatch-signature'], rawBody: raw, lastPushTs: store.state(m.id)?.last_push ?? 0 });
         let data; try { data = JSON.parse(raw.toString('utf8')); } catch { throw new InputError('Некорректный JSON.'); }
         const metrics = sanitizeMetrics(data);
+        // Строки журнала — в отдельную таблицу с поиском, а не в историю проверок
+        if (metrics.logs) { hostLogs.add(m.id, metrics.logs); delete metrics.logs; }
         store.markPush(m.id, ts);
         // Первый security-пакет становится эталоном («нормой»): дальше тревожат только отличия от него
         if (!m.security_baseline && metrics.security?.listen_ports && metrics.security?.admins) {
@@ -217,6 +222,9 @@ export async function createApp(options = {}) {
         const rotate = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/push-key$/);
         if (rotate && method === 'POST') { const key = newPushKey(); store.rotatePushKey(rotate[1], key); return json(res, 200, { push_key: key }); }
         if (url.pathname === '/api/check' && method === 'POST') { let count = 0; for (const m of store.all()) if (engine.request(m.id)) count++; return json(res, 202, { queued: count }); }
+        // Поиск по журналу хоста: q — слова (без синтаксиса FTS), priority — максимум (0 emerg … 7 debug)
+        const logsRoute = url.pathname.match(/^\/api\/monitors\/([a-f\d-]{36})\/logs$/);
+        if (logsRoute && method === 'GET') return json(res, 200, hostLogs.search(logsRoute[1], { q: url.searchParams.get('q') ?? '', priority: url.searchParams.has('priority') ? Number(url.searchParams.get('priority')) : 7, limit: Number(url.searchParams.get('limit')) || 100, before: url.searchParams.has('before') ? Number(url.searchParams.get('before')) : null }));
         const match = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)(?:\/(history|check|detail))?$/);
         if (match) {
           const [, id, action] = match;
@@ -226,7 +234,7 @@ export async function createApp(options = {}) {
           if (method === 'GET' && action === 'detail') return json(res, 200, { now: Date.now(), monitor: store.snapshot().monitors.find(m => m.id === id), checks: store.history(id), series: store.series(id, url.searchParams.get('range') ?? '24h'), retention_days: retentionDays });
           if (method === 'POST' && action === 'check') return json(res, 202, { queued: engine.request(id) });
           if (method === 'PUT' && !action) { store.update(id, validateMonitor(await body(req), m)); engine.tick(); return json(res, 200, { ok: true }); }
-          if (method === 'DELETE' && !action) { store.remove(id); return json(res, 200, { ok: true }); }
+          if (method === 'DELETE' && !action) { hostLogs.removeMonitor(id); store.remove(id); return json(res, 200, { ok: true }); }
         }
         const ack = url.pathname.match(/^\/api\/incidents\/([a-f\d-]+)\/ack$/);
         if (ack && method === 'POST') { store.acknowledge(ack[1]); return json(res, 200, { ok: true }); }
@@ -251,7 +259,8 @@ export async function createApp(options = {}) {
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   origin = publicOrigin || `http://${host === '::1' ? '[::1]' : host}:${server.address().port}`;
   if (options.startEngine !== false) engine.start();
-  return { origin, store, engine, server, notifications, backups, async close() { await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); store.close(); } };
+  const logsPrune = setInterval(() => { try { hostLogs.prune(retentionDays); } catch { /* повтор через час */ } }, 3600000); logsPrune.unref();
+  return { origin, store, engine, server, notifications, backups, hostLogs, async close() { clearInterval(logsPrune); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); store.close(); } };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

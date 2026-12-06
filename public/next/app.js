@@ -486,8 +486,26 @@ async function openDetail(id, range = detailRange) {
   const checks = Array.isArray(detail.checks) ? detail.checks.slice(0, 15) : [];
   $('#detail-checks').replaceChildren(...(checks.length ? checks.map(c => h('li', { class: c.status === 'down' ? 'crit' : c.status === 'degraded' ? 'warn' : 'ok' },
     h('time', {}, new Date(c.ts).toLocaleTimeString('ru-RU')), h('span', {}, clip(c.detail, 80)), h('b', {}, c.latency != null && mm.kind !== 'push' ? `${Math.round(c.latency)} мс` : ''))) : [h('li', { class: 'muted' }, 'Проверок ещё не было.')]));
+  logsFor(mm);
   if (!$('#detail').open) $('#detail').showModal();
 }
+// Журнал хоста: только текст узлов, поиск — слова (синтаксис FTS сервер не принимает)
+let logsHost = null;
+async function logsFor(mm, q, priority) {
+  const box = $('#detail-logs'); box.hidden = mm.kind !== 'push' || demo;
+  if (box.hidden) return;
+  if (logsHost !== mm.id) { logsHost = mm.id; $('#logs-form').reset(); }
+  // При обновлении окна сохраняем введённый поиск
+  const f = $('#logs-form').elements; q ??= f.q.value; priority ??= f.priority.value;
+  const list = $('#detail-logs-list');
+  let rows;
+  try { rows = await api(`/api/monitors/${encodeURIComponent(mm.id)}/logs?limit=200&priority=${encodeURIComponent(priority)}&q=${encodeURIComponent(q)}`); }
+  catch (e) { return list.replaceChildren(h('li', { class: 'muted' }, h('span', {}, e instanceof AuthError ? 'Нужен вход.' : clip(e.message, 120)))); }
+  if (logsHost !== mm.id) return;
+  list.replaceChildren(...(Array.isArray(rows) && rows.length ? rows.map(r => h('li', { class: `p${Math.max(0, Math.min(7, Number(r.priority) || 0))}` }, h('time', {}, new Date(r.ts).toLocaleTimeString('ru-RU')), h('b', {}, clip(r.unit, 40)), h('span', {}, clip(r.message, 300))))
+    : [h('li', { class: 'muted' }, h('span', {}, q ? 'Ничего не найдено.' : 'Записей нет. Сбор журнала включается на хосте: AGENT_LOGS=1 (docs/host-logs.md).'))]));
+}
+$('#logs-form').addEventListener('submit', e => { e.preventDefault(); const m = state.monitors.find(x => x.id === logsHost); if (m) logsFor(m, e.target.elements.q.value, e.target.elements.priority.value); });
 $('#detail').addEventListener('click', e => { const b = e.target.closest('button[data-range]'); if (b && detailId) openDetail(detailId, b.dataset.range); });
 $('#detail').addEventListener('close', () => { detailId = null; const u = $$('.unit').find(x => x.dataset.id === selected); u?.focus({ preventScroll: true }); });
 function maintText(w) {

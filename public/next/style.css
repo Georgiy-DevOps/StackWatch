@@ -246,6 +246,12 @@ dialog#maint, dialog#help { width: min(560px, 94vw); padding: 0; background: var
 .chart-svg .avg { stroke: var(--ok); stroke-width: 2; }
 .chart-svg .dot { fill: var(--ok); } .chart-svg .dot.warn { fill: var(--warn); } .chart-svg .dot.crit { fill: var(--crit); } .chart-svg .dot.none { fill: var(--info); }
 .chart-svg .avg.warn { stroke: var(--warn); } .chart-svg .avg.crit { stroke: var(--crit); } .chart-svg .avg.none { stroke: var(--info); }
+/* Журнал хоста */
+.detail-logs { margin-top: 16px; } .detail-logs h3 { margin: 0 0 8px; font: 600 11px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.logs-form { display: flex; gap: 8px; margin-bottom: 8px; } .logs-form input { flex: 1; }
+.logs { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow: auto; font: 400 12px var(--mono); }
+.logs li { display: grid; grid-template-columns: 70px 140px 1fr; gap: 8px; padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,.04); }
+.logs li span { overflow-wrap: anywhere; } .logs li.p3 span, .logs li.p2 span, .logs li.p1 span, .logs li.p0 span { color: var(--crit); } .logs li.p4 span { color: var(--warn); }
 .detail-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .detail-cols h3 { margin: 0 0 8px; font: 600 11px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
 #detail-meta { max-height: 260px; overflow: auto; }

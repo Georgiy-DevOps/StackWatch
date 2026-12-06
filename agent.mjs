@@ -54,6 +54,36 @@ function diskSample(p = diskPath) {
 
 // --- Linux ---
 const REAL_FS = new Set(['ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs', 'f2fs', 'jfs', 'reiserfs', 'vfat', 'exfat', 'ntfs', 'ntfs3']);
+// --- Журнал (warning и выше) для поиска в карточке хоста. Включается AGENT_LOGS=1 ---
+// Секреты маскируются здесь и ещё раз на хабе; командные строки процессов не собираются.
+const LOG_PRIORITY = /^[0-7]$/.test(process.env.AGENT_LOGS_PRIORITY ?? '') ? process.env.AGENT_LOGS_PRIORITY : '4';
+const redactLog = s => String(s)
+  .replace(/(authorization:\s*(?:bearer|basic)\s+)\S+/gi, '$1<redacted>')
+  .replace(/\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)(\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)/gi, '$1$2<redacted>')
+  .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g, '<private-key>');
+let logCursor = null;
+async function linuxLogs(windowSeconds) {
+  const out = await run('journalctl', ['--no-pager', '-q', '-o', 'json', '-p', LOG_PRIORITY, '-n', '400', logCursor ? `--after-cursor=${logCursor}` : `--since=-${Math.max(10, windowSeconds)}s`]);
+  if (out === null) return null;
+  const rows = [];
+  for (const line of out.split('\n')) {
+    if (!line) continue;
+    try {
+      const e = JSON.parse(line); logCursor = e.__CURSOR ?? logCursor;
+      if (typeof e.MESSAGE !== 'string') continue; // бинарные сообщения пропускаем
+      rows.push({ ts: Math.floor(Number(e.__REALTIME_TIMESTAMP) / 1000), priority: Number(e.PRIORITY ?? 4), unit: String(e._SYSTEMD_UNIT ?? e.SYSLOG_IDENTIFIER ?? '').slice(0, 64), message: redactLog(e.MESSAGE).slice(0, 300) });
+    } catch { /* битая строка */ }
+  }
+  return { logs: rows.slice(-40), logs_dropped: Math.max(0, rows.length - 40) };
+}
+const PS_LOGS = `$since = (Get-Date).AddSeconds(-[int]$env:SW_WINDOW)
+@(Get-WinEvent -FilterHashtable @{ LogName = 'System','Application'; Level = 1,2,3; StartTime = $since } -MaxEvents 40 -ErrorAction SilentlyContinue | ForEach-Object { @{ ts = [int64](($_.TimeCreated.ToUniversalTime() - [datetime]'1970-01-01').TotalMilliseconds); priority = @{1=2;2=3;3=4}[[int]$_.Level]; unit = [string]$_.ProviderName; message = [string]$_.Message } }) | ConvertTo-Json -Depth 3 -Compress`;
+async function windowsLogs(windowSeconds) {
+  const out = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_LOGS], { SW_WINDOW: String(windowSeconds) });
+  if (!out?.trim()) return { logs: [] };
+  try { const data = JSON.parse(out); return { logs: (Array.isArray(data) ? data : [data]).map(l => ({ ...l, message: redactLog(l.message ?? '').slice(0, 300) })) }; } catch { return null; }
+}
+
 async function linuxExtras() {
   const disks = [];
   const seen = new Set();
@@ -210,6 +240,7 @@ async function collect(windowSeconds = 60) {
   const extras = process.platform === 'linux' ? await linuxExtras() : process.platform === 'win32' ? await windowsExtras(windowSeconds) : {};
   // AGENT_SECURITY=0 отключает security-телеметрию (например, если журнал читать нельзя по политике)
   if (process.platform === 'linux' && process.env.AGENT_SECURITY !== '0') extras.security = await linuxSecurity(windowSeconds);
+  if (process.env.AGENT_LOGS === '1') { const l = process.platform === 'linux' ? await linuxLogs(windowSeconds) : process.platform === 'win32' ? await windowsLogs(windowSeconds) : null; if (l) Object.assign(extras, l); }
   if (process.env.AGENT_SECURITY === '0') delete extras.security;
   // disk = самый заполненный том: алерт должен сработать, даже если забит не системный диск
   if (process.env.AGENT_GATE !== '0') { const g = gateInfo(extras); if (g) extras.gate = g; }
