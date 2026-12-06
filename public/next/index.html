@@ -217,6 +217,11 @@
       <div class="detail-cols"><section><h3>Хост</h3><ul class="kv" id="detail-meta"></ul></section><section><h3>Последние проверки</h3><ol class="checks" id="detail-checks"></ol></section></div>
       <section class="detail-hids" id="detail-hids" hidden><h3>Целостность и CVE</h3><ul class="kv" id="detail-hids-list"></ul></section>
       <section class="detail-game" id="detail-game" hidden><h3>Игроки · SDK</h3><div id="detail-game-body"></div></section>
+      <section class="detail-logs" id="detail-logs" hidden>
+        <h3>Журнал · warning и выше</h3>
+        <form id="logs-form" class="logs-form" role="search"><input name="q" type="search" maxlength="200" placeholder="Поиск: nginx timeout" aria-label="Поиск по журналу"><select name="priority" aria-label="Уровень"><option value="4">warning+</option><option value="3">error+</option><option value="2">critical+</option><option value="7">все</option></select><button class="btn" type="submit">Найти</button></form>
+        <ol class="logs" id="detail-logs-list"></ol>
+      </section>
     </div>
   </dialog>
 
