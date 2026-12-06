@@ -161,6 +161,12 @@ h1, h2 { margin: 0; font: 600 12px var(--mono); text-transform: uppercase; lette
 .game-list li { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: center; padding: 6px 8px; border-left: 2px solid var(--ok); }
 .game-list li.warn { border-color: var(--warn); } .game-list li.crit { border-color: var(--crit); }
 .game-list li.muted { display: block; border: 0; padding: 0; }
+/* Игровая телеметрия */
+/* hidden должен скрывать и label с display: grid (раньше в форме был виден «Токен агента» у игровых и TCP) */
+.form [hidden] { display: none !important; }
+.game-list .tick small { display: block; font: 10px var(--mono); color: var(--muted); }
+.game-list .tick small.join.ok { color: var(--ok); } .game-list .tick small.join.crit { color: var(--crit); }
+#f-game .inline { display: flex; gap: 8px; align-items: center; color: var(--text); } #f-game .inline input { width: auto; }
 .game-list strong { display: block; font: 600 12px var(--mono); } .game-list small { color: var(--dim); font-size: 11px; }
 .players, .tick { font: 11px var(--mono); color: var(--muted); }
 
