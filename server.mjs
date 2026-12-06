@@ -8,7 +8,7 @@ import { Engine } from './lib/engine.mjs';
 import { InputError, validateMonitor } from './lib/probe.mjs';
 import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
-import { inMaintenance } from './lib/maintenance.mjs';
+import { inMaintenance, setGlobalWindows, validateGlobalWindows, globalWindowFor } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
@@ -59,6 +59,8 @@ export async function createApp(options = {}) {
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
   const gateTokens = new GateTokens(store);
+  // Глобальные окна обслуживания (lib/maintenance.mjs) живут в настройках и применяются ко всем проверкам
+  setGlobalWindows(store.setting('maintenance_windows', []));
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
   const startedAt = Date.now();
   let origin;
@@ -216,6 +218,13 @@ export async function createApp(options = {}) {
         }
         const rotate = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/push-key$/);
         if (rotate && method === 'POST') { const key = newPushKey(); store.rotatePushKey(rotate[1], key); return json(res, 200, { push_key: key }); }
+        // Глобальные окна обслуживания: весь парк, окружение или список хостов
+        if (url.pathname === '/api/maintenance/windows' && method === 'GET') { const now = Date.now(); return json(res, 200, { windows: store.setting('maintenance_windows', []), active: store.all().filter(m => globalWindowFor(m, now)).map(m => m.id) }); }
+        if (url.pathname === '/api/maintenance/windows' && method === 'PUT') {
+          const windows = validateGlobalWindows((await body(req))?.windows);
+          store.setSetting('maintenance_windows', windows); setGlobalWindows(windows); store.syncMaintenance(Date.now());
+          return json(res, 200, { windows });
+        }
         if (url.pathname === '/api/check' && method === 'POST') { let count = 0; for (const m of store.all()) if (engine.request(m.id)) count++; return json(res, 202, { queued: count }); }
         const match = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)(?:\/(history|check|detail))?$/);
         if (match) {
