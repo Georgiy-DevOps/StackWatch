@@ -10,6 +10,7 @@ import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
+import { LoginAnomalies, loadAsnDb, parseQuiet } from './lib/anomaly.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -59,6 +60,8 @@ export async function createApp(options = {}) {
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
   const gateTokens = new GateTokens(store);
+  // Аномалии входа: новая сеть, тихие часы, новый sudo (lib/anomaly.mjs, docs/login-anomalies.md)
+  const anomalies = new LoginAnomalies(store, { asnDb: loadAsnDb(options.asnDb ?? process.env.ASN_DB), quiet: parseQuiet(options.loginQuietHours ?? process.env.LOGIN_QUIET_HOURS), timezone: options.loginTimezone ?? process.env.LOGIN_TZ ?? 'UTC', learnDays: Number(options.loginLearnDays ?? process.env.LOGIN_LEARN_DAYS ?? 7) });
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
   const startedAt = Date.now();
   let origin;
@@ -132,8 +135,11 @@ export async function createApp(options = {}) {
           store.setSecurityBaseline(m.id, m.security_baseline);
         }
         if (m.enabled) store.record(m, resultFromMetrics(m, metrics), Date.now(), engine.channels(m));
+        anomalies.host(m, metrics, engine.channels(m));
         return json(res, 202, { ok: true, interval_seconds: m.interval_seconds });
       }
+      // Успешный вход в панель → проверка аномалий (новая сеть, тихие часы) после ответа
+      if (url.pathname === '/api/login' && method === 'POST') res.once('finish', () => { if (res.statusCode === 200) try { anomalies.hub(clientIp(req), res.swLoginLabel ?? 'panel', engine.channels()); } catch (e) { console.error('Anomaly:', e.message); } });
       // Gate (десктоп-клиент): свой Bearer-токен gate:read, без cookie. Только чтение,
       // поэтому CORS не нужен и не включается: браузерные страницы ответ не прочитают.
       if (url.pathname === '/api/gate/hosts') {
@@ -199,6 +205,7 @@ export async function createApp(options = {}) {
         if (url.pathname === '/api/gate/tokens' && method === 'POST') { const b = await body(req); return json(res, 201, gateTokens.create(b?.name)); }
         const gateToken = url.pathname.match(/^\/api\/gate\/tokens\/([a-f\d-]{36})$/);
         if (gateToken && method === 'DELETE') { gateTokens.revoke(gateToken[1]); return json(res, 200, { ok: true }); }
+        if (url.pathname === '/api/security/anomalies' && method === 'GET') return json(res, 200, anomalies.list());
         if (url.pathname === '/api/watchdog/key' && method === 'GET') return json(res, 200, { token: healthToken });
         if (url.pathname === '/api/monitors' && method === 'POST') {
           const config = validateMonitor(await body(req));
