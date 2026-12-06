@@ -150,7 +150,7 @@ test('webhook failure does not block Telegram; channel retries remain independen
   } finally {store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
-test('online backup restores history, encrypted settings and keys; existing destination remains untouched', async () => {
+test('online backup restores history; plaintext copy carries no keys or ACCESS_KEY; existing destination remains untouched', async () => {
   const dir=folder(), dataDir=path.join(dir,'source');
   const {mkdirSync}=await import('node:fs'); mkdirSync(dataDir);
   const store=new Store(path.join(dataDir,'pulsewatch.sqlite')); let restored;
@@ -163,9 +163,13 @@ test('online backup restores history, encrypted settings and keys; existing dest
     assert.ok(existsSync(path.join(source,'manifest.json'))); assert.ok(backups.status().last_success);
     restoreBackup(source,target); restored=new Store(path.join(target,'pulsewatch.sqlite'));
     assert.equal(restored.all().length,1); assert.equal(restored.history(id).length,1);
-    assert.equal(new NotificationSettings(restored,target).get().token,'12345:restorableSecretToken');
+    // Открытая копия: ни ключа шифрования, ни ACCESS_KEY — токен Telegram вводится заново
+    assert.ok(!existsSync(path.join(source,'secrets.key')));
+    const runtime=JSON.parse(readFileSync(path.join(source,'runtime-settings.json'),'utf8'));
+    assert.equal(runtime.ACCESS_KEY,null); assert.deepEqual(runtime.redacted,['ACCESS_KEY']);
+    assert.ok(!readFileSync(path.join(source,'runtime-settings.json'),'utf8').includes('private-test-key'));
+    const tg=new NotificationSettings(restored,target).get(); assert.equal(tg.token,''); assert.equal(tg.enabled,false); assert.equal(tg.chat_id,'123');
     assert.throws(()=>restoreBackup(source,target),/пустым/);
-    assert.ok(readFileSync(path.join(source,'runtime-settings.json'),'utf8').includes('private-test-key'));
   } finally {restored?.close();store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
