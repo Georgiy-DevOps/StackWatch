@@ -6,6 +6,7 @@
 //    Нужны STACKWATCH_URL, MONITOR_ID и ключ (PUSH_KEY_FILE, $CREDENTIALS_DIRECTORY/push_key или PUSH_KEY).
 //  - pull (совместимость): HTTP /health на AGENT_HOST:AGENT_PORT с Bearer AGENT_TOKEN.
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import { existsSync, readFileSync, readdirSync, statSync, statfsSync, writeFileSync, renameSync } from 'node:fs';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
@@ -326,6 +327,28 @@ function pushKey() {
   return key;
 }
 
+// mTLS (необязательно): AGENT_TLS_CERT/AGENT_TLS_KEY — сертификат хоста от CA хаба (CN = MONITOR_ID),
+// AGENT_TLS_CA — CA сервера, если сертификат хаба не публичный. fetch не умеет клиентские
+// сертификаты, поэтому в этом режиме используем https.request.
+function tlsOptions() {
+  const { AGENT_TLS_CERT: cert, AGENT_TLS_KEY: key, AGENT_TLS_CA: ca } = process.env;
+  if (!cert && !key) return null;
+  if (!cert || !key) { console.error('Для mTLS задайте и AGENT_TLS_CERT, и AGENT_TLS_KEY.'); process.exit(1); }
+  return { cert: readFileSync(cert), key: readFileSync(key), ...(ca ? { ca: readFileSync(ca) } : {}), minVersion: 'TLSv1.3' };
+}
+function postMtls(target, body, headers, tls) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(target, { method: 'POST', headers: { ...headers, 'Content-Length': Buffer.byteLength(body) }, timeout: 10000, ...tls }, res => {
+      const chunks = []; let size = 0;
+      res.on('data', c => { size += c.length; if (size <= 65536) chunks.push(c); });
+      res.on('end', () => { const text = Buffer.concat(chunks).toString('utf8'); resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, json: async () => JSON.parse(text), text: async () => text }); });
+    });
+    req.on('timeout', () => req.destroy(Error('timeout')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
 async function startPush() {
   const base = new URL(process.env.STACKWATCH_URL);
   const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname);
@@ -334,6 +357,8 @@ async function startPush() {
   const id = String(process.env.MONITOR_ID ?? '');
   if (!/^[a-f\d-]{36}$/.test(id)) { console.error('MONITOR_ID: UUID проверки из панели.'); process.exit(1); }
   const key = pushKey();
+  const tls = tlsOptions();
+  if (tls && base.protocol !== 'https:') { console.error('mTLS требует https:// в STACKWATCH_URL (порт MTLS_PORT хаба).'); process.exit(1); }
   let interval = Math.max(10, Math.min(3600, Number(process.env.PUSH_INTERVAL) || 30));
   const target = new URL(`/api/ingest/${id}`, base.origin);
   let lastTs = 0, timer, stopping = false, failures = 0;
@@ -346,7 +371,8 @@ async function startPush() {
       const ts = String(Math.max(Date.now(), lastTs + 1)); lastTs = Number(ts);
       const hash = createHash('sha256').update(body).digest('hex');
       const signature = createHmac('sha256', key).update(`v1:${id}:${ts}:${hash}`).digest('hex');
-      const res = await fetch(target, { method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(10000), headers: { 'Content-Type': 'application/json', 'User-Agent': `StackWatch-Agent/${VERSION}`, 'X-StackWatch-Timestamp': ts, 'X-StackWatch-Signature': signature } });
+      const headers = { 'Content-Type': 'application/json', 'User-Agent': `StackWatch-Agent/${VERSION}`, 'X-StackWatch-Timestamp': ts, 'X-StackWatch-Signature': signature };
+      const res = tls ? await postMtls(target, body, headers, tls) : await fetch(target, { method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(10000), headers });
       if (res.ok) {
         const reply = await res.json().catch(() => ({}));
         // Интервал задаёт сервер (в пределах), чтобы менять его из панели без захода на хост
@@ -363,7 +389,7 @@ async function startPush() {
     const delay = failures ? Math.min(300, interval * 2 ** Math.min(failures - 1, 4)) : interval;
     if (!stopping) timer = setTimeout(tick, delay * 1000);
   }
-  console.log(`StackWatch agent ${VERSION} (push) → ${target.origin}, каждые ${interval} с`);
+  console.log(`StackWatch agent ${VERSION} (push${tls ? ', mTLS' : ''}) → ${target.origin}, каждые ${interval} с`);
   cpuSample(); // первый замер — базовая точка для дельты CPU
   timer = setTimeout(tick, 2000);
   for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { stopping = true; clearTimeout(timer); process.exit(0); });
