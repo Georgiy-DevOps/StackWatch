@@ -8,6 +8,7 @@ import { Store } from './lib/store.mjs';
 import { Engine } from './lib/engine.mjs';
 import { InputError, validateMonitor } from './lib/probe.mjs';
 import { CveScanner, fimBaseline } from './lib/hids.mjs';
+import { Inventory } from './lib/inventory.mjs';
 import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { StatusPage } from './lib/statuspage.mjs';
@@ -184,6 +185,8 @@ export async function createApp(options = {}) {
   const strictCsp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
   // Сверка пакетов с CVE: по умолчанию выключена — хаб не ходит наружу без явного CVE_SOURCE=osv
   const cve = new CveScanner(store, { source: options.cveSource ?? process.env.CVE_SOURCE ?? 'off', fetchImpl: options.cveFetch, intervalHours: Math.max(1, Math.min(168, Number(process.env.CVE_SCAN_HOURS) || 12)) });
+  // Инвентарь хостов («конфиг сервера»): последняя версия и история изменений
+  const inventory = new Inventory(store);
   if (options.startEngine !== false) cve.start();
   // Последний полный список отпечатков файлов по хосту — для «Принять как норму» (в истории хранится только diff)
   const latestFim = new Map();
@@ -242,6 +245,13 @@ export async function createApp(options = {}) {
         if (metrics.logs) { hostLogs.add(m.id, metrics.logs); delete metrics.logs; }
         store.markPush(m.id, ts);
         if (metrics.packages) { cve.inventory(m.id, metrics.packages); delete metrics.packages; }
+        if (metrics.inventory) {
+          const { changes, newRisks } = inventory.accept(m, metrics.inventory);
+          delete metrics.inventory;
+          // Оповещаем только о НОВЫХ рисках (кто-то включил вход по паролю и т.п.); прочие изменения — в истории окна хоста
+          const ch = engine.channels(m);
+          if (newRisks.length && m.enabled && Array.isArray(ch) && ch.length) store.enqueue(m, { id: randomUUID(), type: 'degraded', started_at: Date.now() }, `Конфиг сервера: ${newRisks.map(r => r.text).join('; ')}${changes.length ? ` (изменения: ${changes.slice(0, 5).join('; ')})` : ''}`.slice(0, 1000), Date.now(), ch);
+        }
         if (metrics.fim) latestFim.set(m.id, fimBaseline(metrics.fim));
         // Эталон файлов (FIM) — с первого пакета, где он есть; в т.ч. для хостов, у которых эталон портов уже был
         if (metrics.fim && m.security_baseline && !m.security_baseline.files) {
@@ -459,6 +469,9 @@ export async function createApp(options = {}) {
         const mute = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/mute$/);
         if (mute && method === 'POST') { const b = await body(req); return json(res, 200, { muted_until: store.mute(mute[1], b?.minutes) }); }
         // Снимки процессов при просадках тикрейта
+        // Конфиг сервера (инвентарь): ОС, железо, адреса, настройки безопасности, история изменений
+        const invRoute = url.pathname.match(/^\/api\/monitors\/([a-f\d-]{36})\/inventory$/);
+        if (invRoute && method === 'GET') { if (!store.get(invRoute[1])) throw new InputError('Сервер не найден.', 404); return json(res, 200, inventory.report(invRoute[1])); }
         const snaps = url.pathname.match(/^\/api\/monitors\/([a-f\d-]{36})\/snapshots$/);
         if (snaps && method === 'GET') return json(res, 200, snapshots.list(snaps[1]));
         const ack = url.pathname.match(/^\/api\/incidents\/([a-f\d-]+)\/ack$/);

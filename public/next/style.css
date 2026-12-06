@@ -156,6 +156,7 @@ h1, h2 { margin: 0; font: 600 12px var(--mono); text-transform: uppercase; lette
 .detail-hids h3 { margin: 0 0 8px; font: 600 11px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
 .detail-hids .kv li.crit b { color: var(--crit); } .detail-hids .kv li.warn b { color: var(--warn); } .detail-hids .kv li.ok b { color: var(--ok); }
 .detail-hids a { color: var(--text); }
+.detail-inv h3:not(:first-child) { margin-top: 14px; }
 .kv li.warn b { color: var(--warn); } .kv li.crit b { color: var(--crit); } .kv li.ok b { color: var(--ok); }
 .muted { color: var(--muted); font-size: 12px; }
 .game-list li { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: center; padding: 6px 8px; border-left: 2px solid var(--ok); }

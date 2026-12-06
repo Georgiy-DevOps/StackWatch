@@ -13,7 +13,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 
-const VERSION = '2.3.1';
+const VERSION = '2.4.0';
 const round = n => Math.round(Math.min(100, Math.max(0, n)) * 10) / 10;
 const digest = v => createHash('sha256').update(v).digest();
 const diskPath = process.env.AGENT_DISK_PATH ?? path.parse(process.cwd()).root;
@@ -391,6 +391,8 @@ async function collect(windowSeconds = 60) {
   if (process.platform === 'linux' && process.env.AGENT_TOP !== '0') { try { extras.top = linuxTop(); } catch { /* /proc недоступен */ } }
   if (process.env.AGENT_LOGS === '1') { const l = process.platform === 'linux' ? await linuxLogs(windowSeconds) : process.platform === 'win32' ? await windowsLogs(windowSeconds) : null; if (l) Object.assign(extras, l); }
   if (process.env.AGENT_SECURITY === '0') delete extras.security;
+  // Инвентарь («конфиг сервера»): только при изменении или раз в 6 ч. AGENT_INVENTORY=0 — выключить
+  if (process.env.AGENT_INVENTORY !== '0') { const inv = await inventory(); if (inv.data && (inv.digest !== invSent.digest || Date.now() - invSent.at > 21600000)) extras.inventory = { ...inv.data, digest: inv.digest }; }
   // AGENT_HIDS=0 отключает контроль целостности и инвентарь пакетов
   if (process.platform === 'linux' && process.env.AGENT_HIDS !== '0') {
     extras.fim = linuxFim();
@@ -403,6 +405,165 @@ async function collect(windowSeconds = 60) {
   if (process.env.AGENT_GATE !== '0') { const g = gateInfo(extras); if (g) extras.gate = g; }
   const disk = extras.disks?.length ? Math.max(...extras.disks.map(d => d.used)) : diskSample().used;
   return { ...base, disk, ...extras };
+}
+
+// --- Инвентарь хоста («конфиг сервера») ---
+// Паспорт хоста: ОС, CPU, RAM, тома, адреса и снимок важных настроек. Собираем раз в час,
+// отправляем при изменении или раз в 6 ч (как список пакетов). Содержимое конфигов не уходит:
+// только allowlist ключей с короткими значениями (yes/no/число), разбор — на хосте.
+let invCache = null, invSent = { digest: null, at: 0 };
+const readText = f => { try { return readFileSync(f, 'utf8'); } catch { return null; } };
+
+// sshd_config: семантика sshd — побеждает ПЕРВОЕ значение ключа, Include подставляется на месте,
+// после первого Match глобальные настройки кончаются. Неизвестные ключи (и любые секреты) не читаем.
+const SSH_KEYS = {
+  permitrootlogin: 'ssh.permit_root_login', passwordauthentication: 'ssh.password_auth',
+  kbdinteractiveauthentication: 'ssh.kbd_interactive', challengeresponseauthentication: 'ssh.kbd_interactive',
+  permitemptypasswords: 'ssh.permit_empty_passwords', pubkeyauthentication: 'ssh.pubkey_auth',
+  x11forwarding: 'ssh.x11_forwarding', maxauthtries: 'ssh.max_auth_tries'
+};
+// Умолчания OpenSSH 9.x — если ключ нигде не задан, действует именно оно
+const SSH_DEFAULTS = { 'ssh.permit_root_login': 'prohibit-password', 'ssh.password_auth': 'yes', 'ssh.kbd_interactive': 'yes', 'ssh.permit_empty_passwords': 'no', 'ssh.pubkey_auth': 'yes', 'ssh.x11_forwarding': 'no', 'ssh.max_auth_tries': 6 };
+function sshdSettings(mainFile, readFile = readText, listDir = d => readdirSync(d)) {
+  const base = path.dirname(mainFile), found = {}, ports = [];
+  let partial = false, stop = false, files = 0;
+  // Include: относительные пути — от каталога конфига; глоб только в имени файла (как dir/*.conf)
+  const expand = pat => {
+    const full = path.isAbsolute(pat) ? pat : path.join(base, pat), dir = path.dirname(full), name = path.basename(full);
+    if (!/[*?]/.test(name)) return [full];
+    const re = new RegExp(`^${name.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`);
+    try { return listDir(dir).filter(f => re.test(f)).sort().map(f => path.join(dir, f)); } catch { partial = true; return []; }
+  };
+  const visit = (file, depth) => {
+    if (stop || depth > 4 || ++files > 64) return;
+    const text = readFile(file);
+    // Файл есть, но закрыт (cloud-init пишет 50-cloud-init.conf с правами 0600) — значения могут быть неточны
+    if (text === null) { partial = true; return; }
+    for (const raw of text.split('\n')) {
+      const line = raw.replace(/#.*/, '').trim();
+      const m = /^([A-Za-z]+)\s*(?:=\s*|\s+)(\S.*)$/.exec(line);
+      if (!m) continue;
+      const key = m[1].toLowerCase(), val = m[2].trim().replace(/^"(.*)"$/, '$1');
+      if (key === 'match') { stop = true; return; }
+      if (key === 'include') { for (const pat of val.split(/\s+/)) for (const f of expand(pat)) visit(f, depth + 1); if (stop) return; continue; }
+      if (key === 'port') { const p = Number(val); if (Number.isInteger(p) && p > 0 && p < 65536) ports.push(p); continue; }
+      const k = SSH_KEYS[key];
+      if (k && !(k in found)) found[k] = k === 'ssh.max_auth_tries' ? Number(val) : val.toLowerCase();
+    }
+  };
+  if (readFile(mainFile) === null) return existsSync(mainFile) ? { 'ssh.partial': true } : {};
+  visit(mainFile, 0);
+  return { ...SSH_DEFAULTS, ...found, 'ssh.ports': ports.length ? [...new Set(ports)] : [22], ...(partial ? { 'ssh.partial': true } : {}) };
+}
+
+// Сетевые адреса. Интерфейсы контейнеров/WSL пересоздаются постоянно — в паспорт не берём,
+// иначе история изменений превратится в шум. На Windows только IPv4: IPv6 privacy-адреса меняются ежедневно.
+const NET_SKIP = /^(lo|veth|br-|docker\d|cali|flannel|cni|lxc|virbr|vnet|tap)|^vEthernet \(WSL|^Loopback/i;
+function netInventory() {
+  const out = [];
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    if (NET_SKIP.test(name)) continue;
+    const addrs = (list ?? []).filter(a => !a.internal && (a.family === 'IPv4' || (process.platform !== 'win32' && !/^fe80:/i.test(a.address)))).map(a => a.cidr ?? a.address);
+    if (addrs.length) out.push({ name, addrs: [...new Set(addrs)].slice(0, 8) });
+    if (out.length >= 16) break;
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+const SSHD_CONFIG = process.env.AGENT_SSHD_CONFIG || '/etc/ssh/sshd_config';
+function helperSshd() {
+  try {
+    const st = statSync(FIM_MANIFEST);
+    if (!st.isFile() || (st.mode & 0o022) || Date.now() - st.mtimeMs > 7200000) return null;
+    const m = JSON.parse(readFileSync(FIM_MANIFEST, 'utf8'));
+    return m.sshd && typeof m.sshd === 'object' && !Array.isArray(m.sshd) && !m.sshd['ssh.partial'] ? m.sshd : null;
+  } catch { return null; }
+}
+async function linuxInventory() {
+  const rel = readText('/etc/os-release') ?? '';
+  const osr = k => rel.match(new RegExp(`^${k}="?([^"\\n]+)`, 'm'))?.[1] ?? null;
+  const cpuinfo = readText('/proc/cpuinfo') ?? '';
+  // Физические ядра: уникальные пары (physical id, core id); в контейнерах/ARM их может не быть
+  const cores = new Set(cpuinfo.split('\n\n').map(b => { const p = b.match(/^physical id\s*:\s*(\d+)/m)?.[1], c = b.match(/^core id\s*:\s*(\d+)/m)?.[1]; return p != null && c != null ? `${p}:${c}` : null; }).filter(Boolean));
+  const swap = (readText('/proc/meminfo') ?? '').match(/^SwapTotal:\s+(\d+) kB/m);
+  // Тома — тем же отбором, что и метрики дисков (linuxDisks учитывает systemd-песочницу), плюс тип ФС
+  const mounts = readText('/proc/mounts') ?? '', fsOf = new Map();
+  for (const line of mounts.split('\n')) { const [, m, fs] = line.split(' '); if (m && !fsOf.has(m.replace(/\\040/g, ' '))) fsOf.set(m.replace(/\\040/g, ' '), fs); }
+  const volumes = linuxDisks(mounts).map(mount => { try { const d = statfsSync(mount); return { mount, fs: fsOf.get(mount) ?? null, size_gb: Math.round(d.blocks * d.bsize / 1e8) / 10 }; } catch { return null; } }).filter(Boolean);
+  let settings = sshdSettings(SSHD_CONFIG);
+  // Часть конфига закрыта от агента — берём разбор от помощника stackwatch-fim, если он свежий
+  if (settings['ssh.partial']) { const h = helperSshd(); if (h) settings = h; }
+  settings = { ...settings };
+  // Автообновления: только Debian/Ubuntu (unattended-upgrades); для других дистрибутивов ключ не шлём
+  if (existsSync('/etc/apt/apt.conf.d')) {
+    let on = false;
+    try { for (const f of readdirSync('/etc/apt/apt.conf.d')) { const m = (readText(path.join('/etc/apt/apt.conf.d', f)) ?? '').match(/^\s*APT::Periodic::Unattended-Upgrade\s+"(\d+)"/m); if (m) on = m[1] !== '0'; } } catch { /* каталог закрыт */ }
+    settings['updates.auto'] = on && existsSync('/usr/bin/unattended-upgrade') ? 'on' : 'off';
+  }
+  const ntp = await run('timedatectl', ['show', '-p', 'NTPSynchronized', '--value']);
+  if (ntp?.trim() === 'yes' || ntp?.trim() === 'no') settings['time.ntp_sync'] = ntp.trim();
+  const aslr = readText('/proc/sys/kernel/randomize_va_space');
+  if (aslr && /^[0-2]$/.test(aslr.trim())) settings['kernel.aslr'] = Number(aslr.trim());
+  const fwd = readText('/proc/sys/net/ipv4/ip_forward');
+  if (fwd) settings['net.ip_forward'] = fwd.trim() === '1' ? 'yes' : 'no';
+  const se = readText('/sys/fs/selinux/enforce'), aa = readText('/sys/module/apparmor/parameters/enabled');
+  if (se !== null) settings['mac.selinux'] = se.trim() === '1' ? 'enforcing' : 'permissive';
+  else if (aa !== null) settings['mac.apparmor'] = aa.trim() === 'Y' ? 'on' : 'off';
+  const virt = await run('systemd-detect-virt', []);
+  return {
+    os: { name: osr('NAME'), version: osr('VERSION_ID'), build: null, kernel: os.release(), arch: os.arch(), virt: virt?.trim().slice(0, 32) || null, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+    cpu: { model: os.cpus()[0]?.model?.trim() ?? null, cores: cores.size || null, threads: os.cpus().length || null },
+    memory: { total_mb: Math.round(os.totalmem() / 1048576), swap_mb: swap ? Math.round(Number(swap[1]) / 1024) : null },
+    volumes, net: netInventory(), settings
+  };
+}
+
+// Windows: статический скрипт, только чтение реестра/CIM. BitLocker — через свойство оболочки:
+// Get-BitLockerVolume требует администратора, а агент работает как LOCAL SERVICE.
+const PS_INVENTORY = `
+$ErrorActionPreference = 'SilentlyContinue'
+$r = @{}; $s = @{}
+$cv = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion'
+$r.os = @{ name = (Get-CimInstance Win32_OperatingSystem).Caption; version = [string]$cv.DisplayVersion; build = "$($cv.CurrentBuild).$($cv.UBR)" }
+$cpu = @(Get-CimInstance Win32_Processor)
+$r.cores = [int]($cpu | Measure-Object NumberOfCores -Sum).Sum
+$r.swap_mb = [int](@(Get-CimInstance Win32_PageFileUsage) | Measure-Object AllocatedBaseSize -Sum).Sum
+$r.volumes = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | Where-Object { $_.Size -gt 0 } | ForEach-Object { @{ mount = $_.DeviceID; fs = [string]$_.FileSystem; size_gb = [math]::Round($_.Size / 1GB, 1) } })
+$ts = Get-ItemProperty 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server'
+if ($ts) { $s['rdp.enabled'] = $(if ($ts.fDenyTSConnections -eq 0) { 'yes' } else { 'no' }) }
+$nla = Get-ItemProperty 'HKLM:\\System\\CurrentControlSet\\Control\\Terminal Server\\WinStations\\RDP-Tcp'
+if ($nla) { $s['rdp.nla'] = $(if ($nla.UserAuthentication -eq 1) { 'yes' } else { 'no' }) }
+$smb = Get-SmbServerConfiguration
+if ($smb) { $s['smb.v1'] = $(if ($smb.EnableSMB1Protocol) { 'on' } else { 'off' }) }
+$uac = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System'
+if ($uac) { $s['uac.enabled'] = $(if ($uac.EnableLUA -eq 0) { 'no' } else { 'yes' }) }
+$au = Get-ItemProperty 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU'
+$s['updates.auto'] = $(if ($au -and $au.NoAutoUpdate -eq 1) { 'off' } else { 'on' })
+try { $bl = (New-Object -ComObject Shell.Application).NameSpace($env:SystemDrive + '\\').Self.ExtendedProperty('System.Volume.BitLockerProtection'); $s['bitlocker.system'] = $(if ($bl -eq 1) { 'on' } elseif ($bl -eq 2) { 'off' } else { 'unknown' }) } catch { }
+$r.settings = $s
+$r | ConvertTo-Json -Depth 4 -Compress
+`;
+async function windowsInventory() {
+  const out = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_INVENTORY]);
+  let d = {};
+  try { d = JSON.parse(out?.trim() || '{}'); } catch { /* вывод не JSON */ }
+  if (d.volumes && !Array.isArray(d.volumes)) d.volumes = [d.volumes];
+  const sshd = sshdSettings(path.join(process.env.ProgramData ?? 'C:\\ProgramData', 'ssh', 'sshd_config'));
+  return {
+    os: { name: d.os?.name ?? null, version: d.os?.version || null, build: d.os?.build ?? null, kernel: os.release(), arch: os.arch(), virt: null, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+    cpu: { model: os.cpus()[0]?.model?.trim() ?? null, cores: d.cores || null, threads: os.cpus().length || null },
+    memory: { total_mb: Math.round(os.totalmem() / 1048576), swap_mb: Number.isInteger(d.swap_mb) ? d.swap_mb : null },
+    volumes: d.volumes ?? [], net: netInventory(), settings: { ...sshd, ...(d.settings ?? {}) }
+  };
+}
+
+async function inventory() {
+  const now = Date.now();
+  if (!invCache || now - invCache.at > 3600000) {
+    const data = process.platform === 'linux' ? await linuxInventory() : process.platform === 'win32' ? await windowsInventory() : null;
+    invCache = { at: now, data, digest: data ? createHash('sha256').update(JSON.stringify(data)).digest('hex') : null };
+  }
+  return invCache;
 }
 
 // ================= push =================
@@ -501,6 +662,7 @@ async function startPush() {
         // Интервал задаёт сервер (в пределах), чтобы менять его из панели без захода на хост
         if (Number.isInteger(reply.interval_seconds)) interval = Math.max(10, Math.min(3600, reply.interval_seconds));
         if (data.packages) pkgSent = { digest: data.packages.digest, at: Date.now() };
+        if (data.inventory) invSent = { digest: data.inventory.digest, at: Date.now() };
         runbookResults.splice(0, results.length);
         if (reply.command) runbookCommand(reply.command, key, id);
         if (failures) console.log('Связь с сервером восстановлена.');
@@ -550,7 +712,9 @@ if (process.argv.includes('--fim-manifest')) {
   // Запись атомарная (tmp + rename), права 0644: внутри только пути и хеши, без содержимого.
   const out = process.argv[process.argv.indexOf('--fim-manifest') + 1] ?? FIM_MANIFEST;
   const tmp = `${out}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ version: VERSION, at: Date.now(), ...fimScan() }), { mode: 0o644 });
+  // sshd: помощник с CAP_DAC_READ_SEARCH видит закрытые Include (0600) и кладёт в манифест
+  // только разобранные allowlist-ключи (yes/no/число), не содержимое файлов
+  writeFileSync(tmp, JSON.stringify({ version: VERSION, at: Date.now(), ...fimScan(), sshd: sshdSettings(SSHD_CONFIG) }), { mode: 0o644 });
   renameSync(tmp, out);
   process.exit(0);
 } else if (process.argv.includes('--collect-once')) {
