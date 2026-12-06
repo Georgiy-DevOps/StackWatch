@@ -4,6 +4,12 @@ import { pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { sendNotification, destinationId } from './lib/notifications.mjs';
 
+const WARNING_TEXT = {
+  outbox_failed: 'уведомления не доставляются (исчерпаны попытки)', outbox_stuck: 'очередь уведомлений не разбирается дольше 15 минут',
+  backup_stale: 'резервная копия давно не создавалась', backup_failed: 'последняя резервная копия не удалась',
+  db_large: 'база данных превысила порог DB_WARN_MB', ingest_rejections: 'больше половины пакетов агентов отклонено (атака или сбитые часы)'
+};
+
 export class Watchdog {
   constructor({ url, token, directory, channels, interval = 30000, timeout = 5000, failures = 3, recovery = 2, repeat = 1800000, fetchImpl = fetch, sender = sendNotification }) {
     const u = new URL(url);
@@ -25,7 +31,7 @@ export class Watchdog {
     this.state.last_notice = now;
   }
   async check(now = Date.now()) {
-    let healthy = false;
+    let healthy = false, warnings = null;
     try {
       const response = await this.fetchImpl(this.url, { headers: { Authorization: `Bearer ${this.token}`, 'X-Pulsewatch-Observer': 'watchdog', 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(this.timeout), redirect: 'error' });
       const reader = response.body?.getReader(); let bytes = 0, chunks = [];
@@ -33,6 +39,8 @@ export class Watchdog {
       try { while (true) { const part = await reader.read(); if (part.done) break; bytes += part.value.length; if (bytes > 16384) throw Error('Large response'); chunks.push(Buffer.from(part.value)); } } finally { await reader.cancel().catch(() => {}); }
       const result = JSON.parse(Buffer.concat(chunks));
       healthy = response.ok && result.service === 'pulsewatch' && result.ok === true && Number.isFinite(result.timestamp) && Number.isFinite(result.last_tick) && Math.abs(now - result.timestamp) < 60000 && result.timestamp >= result.last_tick && result.timestamp - result.last_tick < 15000;
+      // Предупреждения хаба (застрявшие алерты, старая копия, база растёт, всплеск отказов ingest)
+      if (healthy && Array.isArray(result.warnings)) warnings = result.warnings.filter(w => typeof w === 'string' && /^[a-z_]{1,32}(:\d{1,9})?$/.test(w)).slice(0, 10).sort();
     } catch { healthy = false; }
     if (now - this.state.last_check > Math.max(this.interval * 3, this.timeout + 30000)) { this.state.failures = 0; this.state.successes = 0; }
     this.state.last_check = now;
@@ -45,6 +53,14 @@ export class Watchdog {
       this.enqueue('recovered', now, 'Служба мониторинга снова отвечает и выполняет проверки.'); this.state.status = 'up'; this.state.down_since = null;
     } else if (healthy && this.state.status === 'unknown') this.state.status = 'up';
     if (this.state.status === 'down' && this.repeat > 0 && now - this.state.last_notice >= this.repeat) this.enqueue('reminder', now, 'Служба мониторинга всё ещё недоступна.');
+    if (warnings) {
+      // Один алерт на смену набора предупреждений (без счётчиков), повтор — по this.repeat
+      const key = warnings.map(w => w.split(':')[0]).join(','), prev = this.state.warn_key ?? '';
+      if (key && (key !== prev || (this.repeat > 0 && now - (this.state.warn_notice ?? 0) >= this.repeat))) {
+        this.enqueue('degraded', now, `Хаб работает, но требует внимания: ${warnings.map(w => WARNING_TEXT[w.split(':')[0]] ?? w).join('; ')}.`); this.state.warn_notice = now;
+      } else if (!key && prev) this.enqueue('recovered', now, 'Предупреждения хаба сняты.');
+      this.state.warn_key = key;
+    }
     this.persist(); await this.deliver(now); return healthy;
   }
   async deliver(now = Date.now()) {

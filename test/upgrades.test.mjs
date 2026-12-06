@@ -194,7 +194,9 @@ test('authenticated v2 API serves live detail, guards health key, and queues Tel
   assert.equal((await health.json()).service,'pulsewatch');
   const created=await (await call('/api/monitors',{method:'POST',body:JSON.stringify({name:'Local',target:app.origin})})).json();
   const detail=await (await call(`/api/monitors/${created.id}/detail?range=7d`)).json();
-  assert.equal(detail.series.points.length,168);assert.equal(detail.monitor.name,'Local');
+  assert.equal(detail.series.points.length,168);
+  const hour=await (await call(`/api/monitors/${created.id}/detail?range=1h`)).json();assert.equal(hour.series.points.length,60);assert.equal(hour.series.step_ms,60000);
+  assert.equal((await call(`/api/monitors/${created.id}/detail?range=30d`)).status,400);assert.equal(detail.monitor.name,'Local');
   const save=await call('/api/notifications',{method:'PUT',body:JSON.stringify({enabled:true,chat_id:'123',token:'12345:fakeTokenForAPITest'})});assert.equal(save.status,200);
   assert.ok(!(await save.text()).includes('fakeTokenForAPITest'));
   assert.equal((await call('/api/notifications/test',{method:'POST'})).status,202);await app.engine.deliver();
@@ -219,4 +221,25 @@ test('schema upgrades from v1 are additive and retain existing configuration and
   db.exec("INSERT INTO states(monitor_id,status) VALUES ('legacy','up'); INSERT INTO checks(monitor_id,ts,healthy,status,latency,detail) VALUES('legacy',123,1,'up',8,'OK')");db.close();
   const store=new Store(file);
   try {assert.equal(store.get('legacy').agent_token,'existing-secret');assert.equal(store.get('legacy').recovery_threshold,2);assert.equal(store.history('legacy').length,1);assert.equal(store.history('legacy')[0].suppressed,0);assert.equal(store.db.prepare('PRAGMA user_version').get().user_version,2);}finally{store.close();rmSync(dir,{recursive:true,force:true});}
+});
+
+test('Command Deck is the home page with strict CSP and Trusted Types, classic UI moved to /classic', async t => {
+  const dir=folder();
+  const app=await createApp({port:0,host:'127.0.0.1',accessKey:'',publicOrigin:'',webhook:'',telegramToken:'',telegramChatId:'',dataDir:dir,healthToken:'separate-health-key-long-enough',autoBackup:false});
+  t.after(async()=>{await app.close();rmSync(dir,{recursive:true,force:true});});
+  for(const route of ['/','/next/app.js','/next/style.css']){
+    const r=await fetch(app.origin+route);assert.equal(r.status,200);
+    const csp=r.headers.get('content-security-policy');
+    assert.match(csp,/require-trusted-types-for 'script'/);assert.doesNotMatch(csp,/unsafe-inline/);
+  }
+  assert.match(await (await fetch(app.origin+'/')).text(),/Command Deck/);
+  // Старые ссылки на /next ведут на главную, без open redirect
+  const moved=await fetch(app.origin+'/next',{redirect:'manual'});assert.equal(moved.status,301);assert.equal(moved.headers.get('location'),'/');
+  assert.equal((await fetch(app.origin+'/next/../server.mjs')).status,404);
+  const classic=await fetch(app.origin+'/classic');assert.equal(classic.status,200);
+  assert.doesNotMatch(classic.headers.get('content-security-policy'),/trusted-types/);
+  assert.match(await classic.text(),/Добавить сервер/);
+  // В новом интерфейсе нет HTML-синков: данные агентов выводятся только как текст.
+  const js=readFileSync(new URL('../public/next/app.js',import.meta.url),'utf8');
+  assert.doesNotMatch(js,/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
 });

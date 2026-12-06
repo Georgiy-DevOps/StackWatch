@@ -1,0 +1,29 @@
+name: pr-body-clean
+# Убирает служебную подпись генератора из описания PR.
+# Правки от GITHUB_TOKEN не запускают workflow повторно, поэтому цикла нет.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions:
+  pull-requests: write
+jobs:
+  clean:
+    # Только PR из этого же репозитория (у форков токен только на чтение).
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            // Тело PR читаем из payload, а не подставляем в shell: так нет инъекции команд.
+            const pr = context.payload.pull_request;
+            const body = pr.body || "";
+            const re = /\n*-{3,}\s*\n+_?Generated (by|with) \[?Claude Code\]?\([^)]*\)_?\s*$/i;
+            if (!re.test(body)) return;
+            await github.rest.pulls.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number,
+              body: body.replace(re, "\n"),
+            });
+            core.info("Подпись удалена");

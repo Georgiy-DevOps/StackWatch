@@ -2,9 +2,18 @@ services:
   pulsewatch:
     build: .
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       HOST: 0.0.0.0
       PORT: 4310
+      # Порт приложения доступен только Caddy внутри сети Docker, поэтому X-Forwarded-For доверенный.
+      TRUST_PROXY: "1"
       PUBLIC_ORIGIN: https://${DOMAIN:?Set DOMAIN using deploy/setup.mjs}
       ACCESS_KEY: ${ACCESS_KEY:?Set ACCESS_KEY}
       HEALTH_TOKEN: ${HEALTH_TOKEN:?Set HEALTH_TOKEN}
@@ -13,13 +22,31 @@ services:
       BACKUP_KEEP: ${BACKUP_KEEP:-7}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:-}
+      # Telegram: токен и чат импортируются только в новую базу, дальше — из панели (шифруются в БД)
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
+      TELEGRAM_ACTIONS: ${TELEGRAM_ACTIONS:-1}
+      TELEGRAM_PAUSE_MINUTES: ${TELEGRAM_PAUSE_MINUTES:-60}
+      CORRELATION_WINDOW_SECONDS: ${CORRELATION_WINDOW_SECONDS:-180}
+      CORRELATION_STORM_MIN: ${CORRELATION_STORM_MIN:-3}
+      FORECAST_ALERT_HOURS: ${FORECAST_ALERT_HOURS:-48}
     volumes:
       - pulsewatch-data:/app/data
     networks:
       - monitoring
   gateway:
-    image: caddy:2-alpine
+    image: caddy:2.11.7-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       pulsewatch:
         condition: service_healthy
