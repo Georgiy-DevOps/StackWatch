@@ -194,7 +194,63 @@ WantedBy=multi-user.target
 UNIT
 chmod 644 "$unit"
 
+# --- Помощник контроля целостности (HIDS-lite) ---
+# Агент без root не видит /root/.ssh, ~/.ssh (0700) и /etc/sudoers.d. Помощник раз в 10 минут
+# хеширует фиксированный список путей и пишет манифест в /run/stackwatch-fim (только пути и хеши).
+# Привилегия одна — CAP_DAC_READ_SEARCH (чтение в обход прав), сети нет вовсе (PrivateNetwork),
+# писать может только в свой RuntimeDirectory. Отключить: SW_FIM_HELPER=0.
+if [[ "${SW_FIM_HELPER:-1}" != 0 ]]; then
+cat > /etc/systemd/system/stackwatch-fim.service <<UNIT
+# Managed by StackWatch push-agent installer
+[Unit]
+Description=StackWatch file integrity snapshot
+[Service]
+Type=oneshot
+DynamicUser=yes
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+RuntimeDirectory=stackwatch-fim
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+ExecStart=$node_bin $root/agent.mjs --fim-manifest /run/stackwatch-fim/manifest.json
+UMask=0022
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=128M
+UNIT
+cat > /etc/systemd/system/stackwatch-fim.timer <<UNIT
+# Managed by StackWatch push-agent installer
+[Unit]
+Description=StackWatch file integrity snapshot (every 10 min)
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=10min
+RandomizedDelaySec=30s
+[Install]
+WantedBy=timers.target
+UNIT
+chmod 644 /etc/systemd/system/stackwatch-fim.service /etc/systemd/system/stackwatch-fim.timer
+fi
+
 systemctl daemon-reload
+if [[ "${SW_FIM_HELPER:-1}" != 0 ]]; then systemctl enable --now stackwatch-fim.timer >/dev/null && systemctl start stackwatch-fim.service || echo 'Помощник целостности не запустился: journalctl -u stackwatch-fim -n 20' >&2; fi
 systemctl enable --now stackwatch-agent.service >/dev/null
 systemctl restart stackwatch-agent.service
 sleep 5
