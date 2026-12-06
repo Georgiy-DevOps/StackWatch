@@ -1,0 +1,19 @@
+name: agent-signature
+# Проверяет, что agent.mjs подписан ключом релизов (docs/signed-agent.md).
+# Пока публичный ключ не закоммичен, проверка пропускается.
+on:
+  pull_request:
+    paths: ['agent.mjs', 'deploy/release/**', 'lib/minisign.mjs']
+  push:
+    branches: [main]
+    paths: ['agent.mjs', 'deploy/release/**', 'lib/minisign.mjs']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: node deploy/release/sign.mjs verify
