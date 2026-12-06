@@ -11,6 +11,7 @@ import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
+import { AuditLog } from './lib/audit.mjs';
 import { AccessTokens, Sessions, can, limitFields, requiredRole, TOKEN_RE } from './lib/access.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -76,6 +77,8 @@ export async function createApp(options = {}) {
   // Сессии хранятся на сервере (lib/access.mjs): выход, отзыв токена и перезапуск действительно
   // отзывают cookie. В памяти лежит только SHA-256 токена, сам токен знает лишь браузер.
   const accessTokens = new AccessTokens(store);
+  // Неизменяемый журнал действий (lib/audit.mjs): хеш-цепочка + якоря вне базы
+  const audit = new AuditLog(store, { anchorFile: options.auditAnchorFile ?? process.env.AUDIT_ANCHOR_FILE ?? '' });
   const sessionTtl = 43200000;
   const sessions = new Sessions({ ttl: sessionTtl, max: 1000 });
   const sessionCookie = req => req.headers.cookie?.split(';').map(v => v.trim()).find(v => v.startsWith('pw_session='))?.slice(11) ?? '';
@@ -86,9 +89,9 @@ export async function createApp(options = {}) {
   const principal = req => {
     if (!accessKey) return { role: 'admin', sid: null, token_id: null, via: 'local' };
     const bearer = bearerToken(req);
-    if (bearer) { const t = accessTokens.verify(bearer); return t ? { role: t.role, sid: null, token_id: t.id, via: 'token' } : null; }
+    if (bearer) { const t = accessTokens.verify(bearer); return t ? { role: t.role, sid: null, token_id: t.id, via: 'token', label: t.name } : null; }
     const s = sessions.get(sessionCookie(req));
-    return s ? { role: s.role, sid: s.sid, token_id: s.token_id, via: 'session' } : null;
+    return s ? { role: s.role, sid: s.sid, token_id: s.token_id, via: 'session', label: s.label } : null;
   };
   const assets = new Map([
     ['/', ['public/next/index.html', 'text/html; charset=utf-8']], ['/classic', ['public/index.html', 'text/html; charset=utf-8']], ['/app.js', ['public/app.js', 'text/javascript; charset=utf-8']],
@@ -145,6 +148,12 @@ export async function createApp(options = {}) {
         return json(res, 200, gateHosts(store.snapshot()));
       }
       // Bearer-токен sw_… браузер сам не подставит (нет CORS), поэтому Origin для него не нужен
+      // Аудит по умолчанию: любое изменяющее действие в API (включая будущие маршруты) попадает
+      // в журнал с итогом. Анонимные запросы, кроме попыток входа, не пишем — это шум.
+      if (url.pathname.startsWith('/api/') && !['GET', 'HEAD'].includes(method)) {
+        const actor = principal(req);
+        if (actor || url.pathname === '/api/login') res.once('finish', () => { try { audit.fromRequest({ method, pathname: url.pathname, status: res.statusCode, actor: { ...(res.swAuditActor ?? actor), ip: clientIp(req) } }); } catch (e) { console.error('Audit: запись не удалась:', e.message); } });
+      }
       if (!['GET', 'HEAD'].includes(method) && req.headers.origin !== origin && !bearerToken(req)) throw new InputError('Запрос разрешён только из этой панели.', 403);
       if (url.pathname === '/healthz' && method === 'GET') {
         if (!equal(req.headers.authorization ?? '', `Bearer ${healthToken}`)) throw new InputError('Требуется ключ наблюдателя.', 401);
@@ -171,6 +180,7 @@ export async function createApp(options = {}) {
         if (!viaToken && !isMaster) { attempt.count++; failures.set(ip, attempt); throw new InputError('Неверный ключ доступа.', 401); }
         failures.delete(ip);
         const token = sessions.create({ role: viaToken ? viaToken.role : 'admin', token_id: viaToken?.id ?? null, label: viaToken ? viaToken.name : 'ACCESS_KEY', ip }, now);
+        res.swAuditActor = { role: viaToken ? viaToken.role : 'admin', via: 'login', token_id: viaToken?.id ?? null, label: viaToken ? viaToken.name : 'ACCESS_KEY' };
         res.setHeader('Set-Cookie', `pw_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionTtl / 1000}${origin.startsWith('https:') ? '; Secure' : ''}`);
         return json(res, 200, { ok: true, role: viaToken ? viaToken.role : 'admin' });
       }
@@ -180,6 +190,12 @@ export async function createApp(options = {}) {
         // Права по таблице маршрутов (lib/access.mjs), по умолчанию — только admin
         const need = requiredRole(method, url.pathname);
         if (!can(who.role, need)) throw new InputError(`Недостаточно прав: нужна роль ${need}.`, 403);
+        // Журнал аудита — только admin (маршрута нет в таблице прав → admin по умолчанию)
+        if (url.pathname === '/api/audit' && method === 'GET') return json(res, 200, audit.list({ before: Number(url.searchParams.get('before')) || undefined, limit: Number(url.searchParams.get('limit')) || 100 }));
+        if (url.pathname === '/api/audit/verify' && method === 'GET') {
+          const seq = Number(url.searchParams.get('seq')), hash = url.searchParams.get('hash');
+          return json(res, 200, audit.verify(Number.isSafeInteger(seq) && seq > 0 && /^[a-f\d]{64}$/.test(hash ?? '') ? { seq, hash } : null));
+        }
         if (url.pathname === '/api/me' && method === 'GET') return json(res, 200, { role: who.role, via: who.via });
         // Роли, токены и сессии — только admin (по таблице прав)
         if (url.pathname === '/api/access/tokens' && method === 'GET') return json(res, 200, accessTokens.list());
@@ -271,7 +287,9 @@ export async function createApp(options = {}) {
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   origin = publicOrigin || `http://${host === '::1' ? '[::1]' : host}:${server.address().port}`;
   if (options.startEngine !== false) engine.start();
-  return { origin, store, engine, server, notifications, backups, async close() { await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); store.close(); } };
+  // Якорь при старте и раз в час: голова цепочки уходит в журнал процесса
+  audit.anchor(); const anchorTimer = setInterval(() => audit.anchor(), 3600000); anchorTimer.unref();
+  return { origin, store, engine, server, notifications, backups, audit, async close() { clearInterval(anchorTimer); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); store.close(); } };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
