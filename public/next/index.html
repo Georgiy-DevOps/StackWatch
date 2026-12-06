@@ -137,6 +137,7 @@
           <label class="g-rcon">Команда<select name="g_rcon_command"><option value="stats">stats (Source: FPS)</option><option value="tps">tps (Paper/Spigot)</option></select></label>
           <label class="wide g-rcon">Переменная с паролем на хабе<input name="g_rcon_password_env" maxlength="45" placeholder="RCON_EU1" autocomplete="off"></label>
           <p class="hint wide g-rcon">RCON — полный доступ к серверу и идёт открытым текстом. Хаб шлёт только фиксированную команду, но включайте его лишь в приватной сети или VPN. Пароль положите в .env хаба (RCON_EU1=…), в базу он не попадает.</p>
+          <label class="wide">Хост сервера (push-агент) — для снимка процессов при просадке тикрейта<select name="g_host_monitor_id"><option value="">не связан</option></select></label>
           <label class="inline wide"><input type="checkbox" name="g_join_check"> Проверка входа: A2S_PLAYER, свободные слоты, нет пароля</label>
           <label class="inline wide"><input type="checkbox" name="g_expect_password"> Пароль на сервере — это нормально (закрытый сервер)</label>
         </div>
