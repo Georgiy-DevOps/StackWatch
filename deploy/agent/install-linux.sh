@@ -22,7 +22,7 @@ umask 077
 trap 'echo "Установка остановлена, см. ошибку выше." >&2' ERR
 runbooks=''   # --runbooks restart-nginx=nginx.service,restart-app=app.service (docs/runbooks.md)
 
-url='' id='' svc='' interval=30 agent_file='' pubkey='' allow_unsigned=0
+url='' id='' svc='' interval=30 agent_file='' pubkey='' allow_unsigned=0 auto_update=1
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --url) url=$2; shift 2;;
@@ -33,12 +33,20 @@ while [[ $# -gt 0 ]]; do
     --agent-file) agent_file=$2; shift 2;;   # локальный agent.mjs вместо загрузки с сервера
     --pubkey) pubkey=$2; shift 2;;           # публичный ключ релизов (строка base64 из stackwatch-release.pub)
     --allow-unsigned) allow_unsigned=1; shift;; # явно разрешить неподписанный агент (не рекомендуется)
+    --no-auto-update) auto_update=0; shift;;   # не обновлять агент автоматически (docs/auto-update.md)
     *) echo "Неизвестный аргумент: $1" >&2; exit 1;;
   esac
 done
 
 [[ $(id -u) == 0 ]] || { echo 'Запустите через sudo.' >&2; exit 1; }
 # Недостающие параметры спрашиваем интерактивно: не нужно вручную подставлять плейсхолдеры в команду
+# Переустановка (например, чтобы включить подпись и автообновление): адрес, ID и ключ берём из текущей установки
+old_env=/etc/stackwatch-agent/agent.env
+if [[ -f "$old_env" ]]; then
+  [[ -n "$url" ]] || url=$(sed -n 's/^STACKWATCH_URL=//p' "$old_env")
+  [[ -n "$id" ]] || id=$(sed -n 's/^MONITOR_ID=//p' "$old_env")
+  [[ -n "$svc" ]] || svc=$(sed -n 's/^AGENT_SERVICES=//p' "$old_env")
+fi
 if [[ -t 0 ]]; then
   [[ -n "$url" ]] || read -rp 'Адрес панели (https://...): ' url
   [[ -n "$id" ]] || read -rp 'ID проверки (из окна «Подключите хост» в панели): ' id
@@ -51,8 +59,12 @@ url=${url%/}
 [[ -z "$svc" || "$svc" =~ ^[A-Za-z0-9_.@:,-]{1,2048}$ ]] || { echo '--services: имена через запятую.' >&2; exit 1; }
 [[ "$interval" =~ ^[0-9]{2,4}$ ]] || { echo '--interval: секунды, 10..3600.' >&2; exit 1; }
 
-if [[ -t 0 ]]; then read -rsp 'Ключ push-агента (64 hex, ввод скрыт): ' key; echo >&2
-else read -r key; fi
+old_key=/etc/stackwatch-agent/push.key
+if [[ -t 0 ]]; then
+  if [[ -s "$old_key" ]]; then read -rsp 'Ключ push-агента (Enter — оставить текущий): ' key; else read -rsp 'Ключ push-агента (64 hex, ввод скрыт): ' key; fi
+  echo >&2
+else read -r key || true; fi
+[[ -z "$key" && -s "$old_key" ]] && key=$(cat "$old_key")
 [[ "$key" =~ ^[a-f0-9]{64}$ ]] || { echo 'Ключ должен быть 64 hex-символа.' >&2; exit 1; }
 
 root=/opt/stackwatch-agent conf=/etc/stackwatch-agent unit=/etc/systemd/system/stackwatch-agent.service
@@ -145,6 +157,7 @@ STACKWATCH_URL=$url
 MONITOR_ID=$id
 PUSH_INTERVAL=$interval
 AGENT_SERVICES=$svc
+AGENT_AUTO_UPDATE=$auto_update
 ENV
 chmod 600 "$conf/agent.env"
 
@@ -275,9 +288,68 @@ UNIT
 chmod 644 /etc/systemd/system/stackwatch-fim.service /etc/systemd/system/stackwatch-fim.timer
 fi
 
+# --- Помощник самообновления (docs/auto-update.md) ---
+# Сам агент свой файл менять не может (песочница выше) — и не должен. Раз в сутки короткоживущий
+# oneshot от root берёт у хаба подписанный agent.mjs, проверяет закреплённым ключом и запретом отката,
+# атомарно подменяет и перезапускает агента; не поднялся — возвращает прежний файл.
+# Писать может только в $root и $conf, ключ push не получает, сеть — только исходящая.
+# Ставится лишь при подписанной установке (есть закреплённый ключ): без ключа обновлять нечем доверять.
+if [[ -f "$pin" ]]; then
+cat > /etc/systemd/system/stackwatch-agent-update.service <<UNIT
+# Managed by StackWatch push-agent installer
+[Unit]
+Description=StackWatch agent self-update (signed releases only)
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+EnvironmentFile=$conf/agent.env
+Environment=AGENT_CONF_DIR=$conf
+ExecStart=$node_bin $root/agent.mjs --self-update
+TimeoutStartSec=5min
+ProtectSystem=strict
+ReadWritePaths=$root $conf
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+# CAP_SYS_ADMIN нужен только для systemctl try-restart (проверка прав в systemd); остальные возможности root убраны
+CapabilityBoundingSet=CAP_SYS_ADMIN
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=192M
+UMask=0022
+UNIT
+cat > /etc/systemd/system/stackwatch-agent-update.timer <<UNIT
+# Managed by StackWatch push-agent installer
+[Unit]
+Description=StackWatch agent self-update window (after the hub window)
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+chmod 644 /etc/systemd/system/stackwatch-agent-update.service /etc/systemd/system/stackwatch-agent-update.timer
+fi
+
 systemctl daemon-reload
 if [[ "${SW_FIM_HELPER:-1}" != 0 ]]; then systemctl enable --now stackwatch-fim.timer >/dev/null && systemctl start stackwatch-fim.service || echo 'Помощник целостности не запустился: journalctl -u stackwatch-fim -n 20' >&2; fi
 systemctl enable --now stackwatch-agent.service >/dev/null
+if [[ -f /etc/systemd/system/stackwatch-agent-update.timer ]]; then systemctl enable --now stackwatch-agent-update.timer >/dev/null; fi
 systemctl restart stackwatch-agent.service
 sleep 5
 if systemctl is-active --quiet stackwatch-agent.service; then
