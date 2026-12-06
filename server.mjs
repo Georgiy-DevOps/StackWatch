@@ -474,6 +474,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     const app = await createApp();
     console.log(`StackWatch running at ${app.origin}`);
     console.log('Keep this process running for continuous checks. Ctrl+C to stop.');
+    if (!app.backups.status().encrypted) console.warn('Backups are NOT encrypted: keys and ACCESS_KEY are excluded from them. Set BACKUP_AGE_RECIPIENTS for complete encrypted backups (docs/backups.md).');
     let stopping = false;
     for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, async () => { if (stopping) return; stopping = true; await app.close(); process.exit(0); });
   } catch (e) { console.error(e.message); process.exit(1); }

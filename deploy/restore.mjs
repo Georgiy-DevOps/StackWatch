@@ -13,13 +13,27 @@ export function restoreBackup(source, destination) {
   if (manifest.version !== 2 || !manifest.database_verified) throw Error('Неизвестный формат резервной копии.');
   if (existsSync(output) && readdirSync(output).length) throw Error('Каталог назначения должен быть пустым. Действующие данные не изменены.');
   const database = new DatabaseSync(path.join(input, 'pulsewatch.sqlite'), { readOnly: true });
+  let orphanToken = false;
   try {
     if (database.prepare('PRAGMA quick_check').get().quick_check !== 'ok') throw Error('Ошибка целостности резервной копии.');
     const settings = database.prepare("SELECT value FROM settings WHERE key='notifications'").get();
-    if (settings && JSON.parse(settings.value).token_cipher && !existsSync(path.join(input, 'secrets.key'))) throw Error('В копии нет ключа шифрования Telegram.');
+    orphanToken = Boolean(settings) && JSON.parse(settings.value).token_cipher && !existsSync(path.join(input, 'secrets.key'));
+    // Старые копии всегда содержали ключ: его отсутствие там — повреждение. В открытой копии
+    // нового формата ключа нет намеренно (secrets_included: false).
+    if (orphanToken && manifest.secrets_included !== false) throw Error('В копии нет ключа шифрования Telegram.');
   } finally { database.close(); }
   mkdirSync(output, { recursive: true, mode: 0o700 });
   for (const name of ['pulsewatch.sqlite','secrets.key','health.key','runtime-settings.json']) if (existsSync(path.join(input,name))) { copyFileSync(path.join(input,name), path.join(output,name)); chmodSync(path.join(output,name), 0o600); }
+  if (orphanToken) {
+    // Шифротекст без ключа бесполезен и не даст хабу стартовать: убираем его и выключаем Telegram
+    const db = new DatabaseSync(path.join(output, 'pulsewatch.sqlite'));
+    try {
+      const s = JSON.parse(db.prepare("SELECT value FROM settings WHERE key='notifications'").get().value);
+      delete s.token_cipher; s.enabled = false;
+      db.prepare("UPDATE settings SET value=? WHERE key='notifications'").run(JSON.stringify(s));
+    } finally { db.close(); }
+    console.warn('Копия без секретов: токен Telegram введите заново в панели, ACCESS_KEY и HEALTH_TOKEN — из вашего .env.');
+  }
   return output;
 }
 // Зашифрованная копия (.tar.age): расшифровка ключом age во временный каталог 0700, затем
