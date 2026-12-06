@@ -151,11 +151,22 @@ h1, h2 { margin: 0; font: 600 12px var(--mono); text-transform: uppercase; lette
 .kv, .game-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 12px; }
 .kv li { display: flex; justify-content: space-between; gap: 10px; }
 .kv li span { color: var(--muted); } .kv li b { font: 500 12px var(--mono); }
+/* HIDS: целостность и CVE в окне хоста */
+.detail-hids { margin-top: 14px; }
+.detail-hids h3 { margin: 0 0 8px; font: 600 11px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.detail-hids .kv li.crit b { color: var(--crit); } .detail-hids .kv li.warn b { color: var(--warn); } .detail-hids .kv li.ok b { color: var(--ok); }
+.detail-hids a { color: var(--text); }
 .kv li.warn b { color: var(--warn); } .kv li.crit b { color: var(--crit); } .kv li.ok b { color: var(--ok); }
 .muted { color: var(--muted); font-size: 12px; }
 .game-list li { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: center; padding: 6px 8px; border-left: 2px solid var(--ok); }
 .game-list li.warn { border-color: var(--warn); } .game-list li.crit { border-color: var(--crit); }
 .game-list li.muted { display: block; border: 0; padding: 0; }
+/* Игровая телеметрия */
+/* hidden должен скрывать и label с display: grid (раньше в форме был виден «Токен агента» у игровых и TCP) */
+.form [hidden] { display: none !important; }
+.game-list .tick small { display: block; font: 10px var(--mono); color: var(--muted); }
+.game-list .tick small.join.ok { color: var(--ok); } .game-list .tick small.join.crit { color: var(--crit); }
+#f-game .inline { display: flex; gap: 8px; align-items: center; color: var(--text); } #f-game .inline input { width: auto; }
 .game-list strong { display: block; font: 600 12px var(--mono); } .game-list small { color: var(--dim); font-size: 11px; }
 .players, .tick { font: 11px var(--mono); color: var(--muted); }
 
@@ -217,6 +228,12 @@ dialog::backdrop { background: rgba(3, 5, 8, .72); backdrop-filter: blur(2px); }
 .warn-note { margin: 0; padding: 8px 10px; border-left: 3px solid var(--warn); background: rgba(255, 181, 71, .07); color: var(--warn); font-size: 12px; }
 .hint { margin: 0; font-size: 12px; color: var(--muted); }
 .copy-row { display: flex; gap: 6px; }
+/* Статус-страница */
+.sp-actions { display: flex; gap: 8px; margin-top: 8px; } .sp-actions a.btn { text-decoration: none; }
+.sp-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.sp-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px; } .sp-table td { padding: 4px; border-top: 1px solid var(--line2); }
+.sp-table input:not([type=checkbox]) { width: 100%; }
+.form label.inline { display: flex; gap: 8px; align-items: center; color: var(--text); } .form label.inline input, .sp-table input[type=checkbox] { width: auto; }
 pre { margin: 0; padding: 10px; background: var(--bg); border: 1px solid var(--line); font: 11px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; color: var(--text); }
 #confirm-text { margin: 0; font-size: 13px; }
 .toasts { position: fixed; right: 20px; bottom: 40px; display: grid; gap: 8px; z-index: 20; }
