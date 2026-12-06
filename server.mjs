@@ -9,8 +9,8 @@ import { InputError, validateMonitor } from './lib/probe.mjs';
 import { CveScanner, fimBaseline } from './lib/hids.mjs';
 import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
-import { inMaintenance } from './lib/maintenance.mjs';
 import { StatusPage } from './lib/statuspage.mjs';
+import { inMaintenance, setGlobalWindows, validateGlobalWindows, globalWindowFor } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
 import { TelegramBot, parseAllowedUsers } from './lib/telegram.mjs';
 import { Mtls, normalizeFingerprint } from './lib/mtls.mjs';
@@ -96,6 +96,8 @@ export async function createApp(options = {}) {
   const snapshots = new PerfSnapshots(store);
   // Снимок процессов хоста при просадке тикрейта (lib/perfsnapshot.mjs)
   engine.onResult = (m, result) => { try { snapshots.onResult(m, result); } catch (e) { console.error('Snapshot:', e.message); } };
+  // Глобальные окна обслуживания (lib/maintenance.mjs) живут в настройках и применяются ко всем проверкам
+  setGlobalWindows(store.setting('maintenance_windows', []));
   const startedAt = Date.now();
   // Исправность хаба: общая для /healthz и heartbeat
   const health = (now = Date.now()) => {
@@ -391,6 +393,13 @@ export async function createApp(options = {}) {
         if (url.pathname === '/api/mtls/revoke' && method === 'POST') { const b = await body(req); return json(res, 200, { revoked: mtls.revoke(b?.fingerprint) }); }
         const rotate = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/push-key$/);
         if (rotate && method === 'POST') { const key = newPushKey(); store.rotatePushKey(rotate[1], key); return json(res, 200, { push_key: key }); }
+        // Глобальные окна обслуживания: весь парк, окружение или список хостов
+        if (url.pathname === '/api/maintenance/windows' && method === 'GET') { const now = Date.now(); return json(res, 200, { windows: store.setting('maintenance_windows', []), active: store.all().filter(m => globalWindowFor(m, now)).map(m => m.id) }); }
+        if (url.pathname === '/api/maintenance/windows' && method === 'PUT') {
+          const windows = validateGlobalWindows((await body(req))?.windows);
+          store.setSetting('maintenance_windows', windows); setGlobalWindows(windows); store.syncMaintenance(Date.now());
+          return json(res, 200, { windows });
+        }
         if (url.pathname === '/api/check' && method === 'POST') { let count = 0; for (const m of store.all()) if (engine.request(m.id)) count++; return json(res, 202, { queued: count }); }
         const match = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)(?:\/(history|check|detail))?$/);
         if (match) {
