@@ -59,6 +59,11 @@ export async function createApp(options = {}) {
   if (healthToken.length < 24) throw Error('HEALTH_TOKEN must contain at least 24 characters.');
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
+  // Корреляция: окно (с) и порог массового сбоя (число одновременных падений; 0 — выключить)
+  const corrWindow = Number(options.correlationWindow ?? process.env.CORRELATION_WINDOW_SECONDS ?? 180), corrStorm = Number(options.correlationStorm ?? process.env.CORRELATION_STORM_MIN ?? 3);
+  if (!Number.isInteger(corrWindow) || corrWindow < 0 || corrWindow > 3600) throw Error('CORRELATION_WINDOW_SECONDS must be an integer from 0 to 3600.');
+  if (!Number.isInteger(corrStorm) || corrStorm < 0 || corrStorm > 100) throw Error('CORRELATION_STORM_MIN must be an integer from 0 to 100.');
+  store.correlation = { ...store.correlation, windowMs: corrWindow * 1000, stormMin: corrStorm };
   const gateTokens = new GateTokens(store);
   // Кнопки дежурного в Telegram. Токен бота — только из env/зашифрованных настроек, в логи не пишется.
   const bot = new TelegramBot(store, notifications, {
