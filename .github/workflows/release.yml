@@ -3,7 +3,7 @@
 # Безопасность:
 #  - actions закреплены по SHA, кэша нет (отравление кэша из PR не попадёт в релиз);
 #  - тесты и проверки идут в job `check` без секретов и с правом только на чтение;
-#  - ключ подписи живёт только в окружении `release` (required reviewer = ручное подтверждение,
+#  - ключ подписи (MINISIGN_SECRET_KEY: стандартный minisign -W или PEM из keygen.mjs) живёт только в окружении `release` (required reviewer = ручное подтверждение,
 #    деплой только с тегов v*). Job `sign` пересобирает файлы из того же коммита, а не берёт их из `check`;
 #  - тег проверяется регуляркой до использования, ${{ }} в shell не подставляется (только через env);
 #  - тег должен указывать на коммит из main и быть новее прошлого релиза (запрет отката на уровне CI);
@@ -88,18 +88,34 @@ jobs:
         run: node deploy/release/release.mjs manifest "$VERSION" "$GITHUB_SHA" dist
       - name: Подпись
         env:
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          VERSION: ${{ needs.check.outputs.version }}
         run: |
-          [ -n "$RELEASE_SIGNING_KEY" ] || { echo "::error::нет секрета RELEASE_SIGNING_KEY в окружении release"; exit 1; }
+          [ -n "$MINISIGN_SECRET_KEY" ] || { echo "::error::нет секрета MINISIGN_SECRET_KEY в окружении release"; exit 1; }
           umask 077
           KEY="$RUNNER_TEMP/release.key"
           trap 'shred -u "$KEY" 2>/dev/null || rm -f "$KEY"' EXIT
-          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY"
-          node deploy/release/release.mjs sign "$KEY" dist
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY"
+          if grep -q 'BEGIN PRIVATE KEY' "$KEY"; then
+            # Ключ из deploy/release/keygen.mjs (PEM)
+            node deploy/release/release.mjs sign "$KEY" dist
+          else
+            # Стандартный ключ minisign (minisign -G -W) — тот же, что у Gate.
+            # -H: prehash (алгоритм ED), его требуют проверяльщики на хостах
+            sudo apt-get install -y -qq minisign >/dev/null
+            AV=$(node -p 'require("./dist/release.json").agent.version')
+            TS=$(date +%s)
+            minisign -S -H -s "$KEY" -m dist/agent.mjs -x dist/agent.mjs.minisig -t "file=agent.mjs version=$AV timestamp=$TS"
+            minisign -S -H -s "$KEY" -m dist/release.json -x dist/release.json.minisig -t "file=release.json version=$VERSION commit=$GITHUB_SHA timestamp=$TS"
+          fi
       - name: Проверка ключом из репозитория
         env:
           VERSION: ${{ needs.check.outputs.version }}
-        run: node deploy/release/release.mjs verify dist "$VERSION" "$GITHUB_SHA"
+        run: |
+          node deploy/release/release.mjs verify dist "$VERSION" "$GITHUB_SHA"
+          # Строгая проверка тем же кодом, что на хабе (только алгоритм ED, как у установщиков и агента)
+          node deploy/update/verify-release.mjs release deploy/release/stackwatch-release.pub dist/release.json dist/release.json.minisig 0.0.0
+          node deploy/update/verify-release.mjs agent deploy/release/stackwatch-release.pub dist/agent.mjs dist/agent.mjs.minisig
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
