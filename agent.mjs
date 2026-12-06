@@ -108,6 +108,16 @@ function linuxAdmins() {
     return [...members].sort();
   } catch { return null; }
 }
+// Успешные входы SSH и sudo за интервал — для детекта аномалий на хабе.
+// Из sudo берём только «кто → под кем», без команды: в аргументах бывают пароли.
+async function linuxLogins(windowSeconds) {
+  const since = `--since=-${Math.max(10, windowSeconds)}s`, out = {};
+  const ssh = await run('journalctl', ['--no-pager', '-q', '-o', 'cat', since, '_COMM=sshd', '_COMM=sshd-session']);
+  if (ssh !== null) out.logins = ssh.split('\n').map(l => /Accepted (publickey|password|keyboard-interactive)\S* for (\S+) from ([\da-fA-F.:]+) port/.exec(l)).filter(Boolean).map(m => ({ method: m[1].split('/')[0], user: m[2], ip: m[3] })).slice(0, 20);
+  const sudo = await run('journalctl', ['--no-pager', '-q', '-o', 'cat', since, '_COMM=sudo']);
+  if (sudo !== null) out.sudo = sudo.split('\n').map(l => /^\s*(\S+) : .*;\s*USER=(\S+)\s*;/.exec(l)).filter(Boolean).map(m => ({ user: m[1], as: m[2] })).slice(0, 20);
+  return out;
+}
 async function linuxSecurity(windowSeconds) {
   const sec = { listen_ports: linuxListenPorts(), admins: linuxAdmins() };
   const fw = await run('systemctl', ['is-active', 'ufw']);
@@ -245,6 +255,8 @@ try {
   $sec.rdp_failed = @($fails | Where-Object { $_.Properties[10].Value -eq 10 }).Count
   $sec.failed_ips = @($fails | ForEach-Object { [string]$_.Properties[19].Value } | Where-Object { $_ -and $_ -ne '-' } | Select-Object -Unique -First 10)
 } catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $sec.auth_failed = 0; $sec.rdp_failed = 0; $sec.failed_ips = @() } }
+# 4624 LogonType 10 — успешный вход по RDP (для детекта аномалий): только имя и IP
+try { $sec.logins = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4624; StartTime = $since } -ErrorAction Stop | Where-Object { $_.Properties[8].Value -eq 10 } | Select-Object -First 20 | ForEach-Object { @{ user = [string]$_.Properties[5].Value; ip = [string]$_.Properties[18].Value; method = 'rdp' } }) } catch { }
 $r.security = $sec
 $r | ConvertTo-Json -Depth 4 -Compress
 `;
@@ -255,7 +267,7 @@ async function windowsExtras(windowSeconds) {
     const data = JSON.parse(out.trim());
     // ConvertTo-Json превращает массив из одного элемента в объект — нормализуем
     for (const k of ['disks', 'services']) if (data[k] && !Array.isArray(data[k])) data[k] = [data[k]];
-    for (const k of ['listen_ports', 'admins', 'failed_ips']) if (data.security && data.security[k] !== undefined && !Array.isArray(data.security[k])) data.security[k] = [data.security[k]];
+    for (const k of ['listen_ports', 'admins', 'failed_ips', 'logins']) if (data.security && data.security[k] !== undefined && !Array.isArray(data.security[k])) data.security[k] = [data.security[k]];
     return data;
   } catch { return {}; }
 }
@@ -304,6 +316,7 @@ async function collect(windowSeconds = 60) {
   const extras = process.platform === 'linux' ? await linuxExtras() : process.platform === 'win32' ? await windowsExtras(windowSeconds) : {};
   // AGENT_SECURITY=0 отключает security-телеметрию (например, если журнал читать нельзя по политике)
   if (process.platform === 'linux' && process.env.AGENT_SECURITY !== '0') extras.security = await linuxSecurity(windowSeconds);
+  if (extras.security && process.env.AGENT_LOGINS !== '0') Object.assign(extras.security, await linuxLogins(windowSeconds));
   if (process.env.AGENT_SECURITY === '0') delete extras.security;
   // AGENT_HIDS=0 отключает контроль целостности и инвентарь пакетов
   if (process.platform === 'linux' && process.env.AGENT_HIDS !== '0') {

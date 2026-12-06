@@ -15,6 +15,7 @@ import { GateTokens, gateHosts } from './lib/gate.mjs';
 import { TelegramBot, parseAllowedUsers } from './lib/telegram.mjs';
 import { Mtls, normalizeFingerprint } from './lib/mtls.mjs';
 import { HubMetrics, startHeartbeat } from './lib/hubmetrics.mjs';
+import { LoginAnomalies, loadAsnDb, parseQuiet } from './lib/anomaly.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 import { AuditLog } from './lib/audit.mjs';
 import { AccessTokens, Sessions, can, limitFields, requiredRole, TOKEN_RE } from './lib/access.mjs';
@@ -86,6 +87,8 @@ export async function createApp(options = {}) {
   const mtls = options.mtls instanceof Mtls ? options.mtls : new Mtls(store, { mode: options.mtlsMode ?? process.env.MTLS_MODE ?? 'off', port: options.mtlsPort ?? process.env.MTLS_PORT, cert: options.mtlsCert ?? process.env.MTLS_CERT, key: options.mtlsKey ?? process.env.MTLS_KEY, ca: options.mtlsCa ?? process.env.MTLS_CA });
   // Метрики самого хаба (/metrics) и предупреждения для наблюдателя (lib/hubmetrics.mjs)
   const hubMetrics = new HubMetrics(store, database, { backups, dbWarnBytes: (Number(process.env.DB_WARN_MB) || 1024) * 1048576 });
+  // Аномалии входа: новая сеть, тихие часы, новый sudo (lib/anomaly.mjs, docs/login-anomalies.md)
+  const anomalies = new LoginAnomalies(store, { asnDb: loadAsnDb(options.asnDb ?? process.env.ASN_DB), quiet: parseQuiet(options.loginQuietHours ?? process.env.LOGIN_QUIET_HOURS), timezone: options.loginTimezone ?? process.env.LOGIN_TZ ?? 'UTC', learnDays: Number(options.loginLearnDays ?? process.env.LOGIN_LEARN_DAYS ?? 7) });
   const startedAt = Date.now();
   // Исправность хаба: общая для /healthz и heartbeat
   const health = (now = Date.now()) => {
@@ -217,8 +220,11 @@ export async function createApp(options = {}) {
           store.setSecurityBaseline(m.id, m.security_baseline);
         }
         if (m.enabled) store.record(m, resultFromMetrics(m, metrics), Date.now(), engine.channels(m));
+        anomalies.host(m, metrics, engine.channels(m));
         return json(res, 202, { ok: true, interval_seconds: m.interval_seconds });
       }
+      // Успешный вход в панель → проверка аномалий (новая сеть, тихие часы) после ответа
+      if (url.pathname === '/api/login' && method === 'POST') res.once('finish', () => { if (res.statusCode === 200) try { anomalies.hub(clientIp(req), res.swAuditActor?.label ?? 'panel', engine.channels()); } catch (e) { console.error('Anomaly:', e.message); } });
       // Gate (десктоп-клиент): свой Bearer-токен gate:read, без cookie. Только чтение,
       // поэтому CORS не нужен и не включается: браузерные страницы ответ не прочитают.
       if (url.pathname === '/api/gate/hosts') {
@@ -320,6 +326,7 @@ export async function createApp(options = {}) {
         // Настройки статус-страницы — из админки (по умолчанию только admin)
         if (url.pathname === '/api/status-page' && method === 'GET') return json(res, 200, statusPage.config());
         if (url.pathname === '/api/status-page' && method === 'PUT') return json(res, 200, statusPage.save(await body(req)));
+        if (url.pathname === '/api/security/anomalies' && method === 'GET') return json(res, 200, anomalies.list());
         if (url.pathname === '/api/watchdog/key' && method === 'GET') return json(res, 200, { token: healthToken });
         if (url.pathname === '/api/monitors' && method === 'POST') {
           const config = validateMonitor(await body(req));
