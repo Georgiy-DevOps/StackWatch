@@ -671,7 +671,7 @@ async function gamePanel(mm, seq) {
   box.hidden = mm.kind !== 'game' || demo;
   if (box.hidden) return body.replaceChildren();
   let t, keys;
-  try { [t, keys] = await Promise.all([api(`/api/game/${encodeURIComponent(mm.id)}/telemetry`), api(`/api/game/${encodeURIComponent(mm.id)}/keys`)]); }
+  try { [t, keys] = await Promise.all([api(`/api/game/${encodeURIComponent(mm.id)}/telemetry`), api(`/api/game/${encodeURIComponent(mm.id)}/keys`).catch(() => ({ configured: false, forbidden: true }))]); }
   catch (e) { return body.replaceChildren(h('p', { class: 'muted' }, e instanceof AuthError ? 'Нужен вход.' : clip(e.message, 120))); }
   if (seq !== detailSeq) return;
   const parts = [];
@@ -691,7 +691,7 @@ async function gamePanel(mm, seq) {
     const field = (label, value) => h('label', {}, label, h('input', { readonly: '', value: String(value) }));
     body.append(h('div', { class: 'sdk-keys' }, h('p', { class: 'hint' }, 'Серверный ключ показывается один раз: только в конфиг выделенного сервера, никогда в клиентский билд.'), field('Серверный ключ (секрет)', k.server_key), field('Клиентский ключ (публичный, только крэши)', k.client_key), field('ID', mm.id)));
   })));
-  parts.push(h('div', { class: 'detail-actions' }, issue, keys.configured ? h('small', { class: 'muted' }, `Клиентский ключ: ${clip(keys.client_key, 40)}`) : null));
+  if (!keys.forbidden) parts.push(h('div', { class: 'detail-actions' }, issue, keys.configured ? h('small', { class: 'muted' }, `Клиентский ключ: ${clip(keys.client_key, 40)}`) : null));
   body.replaceChildren(...parts.filter(Boolean));
 }
 // Журнал хоста: только текст узлов, поиск — слова (синтаксис FTS сервер не принимает)
