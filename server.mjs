@@ -20,6 +20,7 @@ import { GameTelemetry, GAME_MAX_BYTES } from './lib/gamesdk.mjs';
 import { PerfSnapshots } from './lib/perfsnapshot.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 import { AuditLog } from './lib/audit.mjs';
+import { Runbooks } from './lib/runbooks.mjs';
 import { AccessTokens, Sessions, can, limitFields, requiredRole, TOKEN_RE } from './lib/access.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -128,6 +129,8 @@ export async function createApp(options = {}) {
   const accessTokens = new AccessTokens(store);
   // Неизменяемый журнал действий (lib/audit.mjs): хеш-цепочка + якоря вне базы
   const audit = new AuditLog(store, { anchorFile: options.auditAnchorFile ?? process.env.AUDIT_ANCHOR_FILE ?? '' });
+  // Runbooks (lib/runbooks.mjs): итоги выполнения пишутся в тот же журнал аудита
+  const runbooks = new Runbooks(store, audit);
   const sessionTtl = 43200000;
   const sessions = new Sessions({ ttl: sessionTtl, max: 1000 });
   const sessionCookie = req => req.headers.cookie?.split(';').map(v => v.trim()).find(v => v.startsWith('pw_session='))?.slice(11) ?? '';
@@ -230,7 +233,9 @@ export async function createApp(options = {}) {
         }
         if (m.enabled) store.record(m, resultFromMetrics(m, metrics), Date.now(), engine.channels(m));
         anomalies.host(m, metrics, engine.channels(m));
-        return json(res, 202, { ok: true, interval_seconds: m.interval_seconds });
+        // Команда runbook (если оператор её запросил) уходит в ответе: агент сам её забирает
+        const command = runbooks.afterIngest(m, metrics);
+        return json(res, 202, { ok: true, interval_seconds: m.interval_seconds, ...(command ? { command } : {}) });
       }
       // Успешный вход в панель → проверка аномалий (новая сеть, тихие часы) после ответа
       if (url.pathname === '/api/login' && method === 'POST') res.once('finish', () => { if (res.statusCode === 200) try { anomalies.hub(clientIp(req), res.swAuditActor?.label ?? 'panel', engine.channels()); } catch (e) { console.error('Anomaly:', e.message); } });
@@ -371,6 +376,10 @@ export async function createApp(options = {}) {
           // Ключ push-агента показываем один раз, при создании; в snapshot он не попадает
           return json(res, 201, config.kind === 'push' ? { id, push_key: config.push_key } : { id });
         }
+        // Runbooks: запуск (operator, подтверждение именем) и история
+        const rb = url.pathname.match(/^\/api\/monitors\/([a-f\d-]{36})\/runbooks(?:\/([a-z0-9_-]+))?$/);
+        if (rb && method === 'GET' && !rb[2]) return json(res, 200, { available: runbooks.advertised(store.get(rb[1]) ?? { id: rb[1] }), jobs: runbooks.list(rb[1]) });
+        if (rb && method === 'POST' && rb[2]) { const b = await body(req); return json(res, 202, runbooks.request(store.get(rb[1]), rb[2], who, b?.confirm)); }
         // «Принять как норму»: эталон берётся из последнего пакета на сервере, а не из тела запроса
         const accept = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/security-baseline$/);
         if (accept && method === 'POST') {
@@ -448,7 +457,7 @@ export async function createApp(options = {}) {
   // Якорь при старте и раз в час: голова цепочки уходит в журнал процесса
   audit.anchor(); const anchorTimer = setInterval(() => audit.anchor(), 3600000); anchorTimer.unref();
   const gamePrune = setInterval(() => { try { game.prune(retentionDays); } catch { /* следующая попытка через час */ } }, 3600000); gamePrune.unref();
-  return { origin, store, engine, server, notifications, backups, bot, hubMetrics, audit, game, async close() { await bot.stop(); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); await mtls.close(); heartbeat?.stop(); clearInterval(anchorTimer); clearInterval(gamePrune); store.close(); }, mtls };
+  return { origin, store, engine, server, notifications, backups, bot, hubMetrics, audit, game, runbooks, async close() { await bot.stop(); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); await mtls.close(); heartbeat?.stop(); clearInterval(anchorTimer); clearInterval(gamePrune); store.close(); }, mtls };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

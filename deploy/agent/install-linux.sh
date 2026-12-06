@@ -20,6 +20,7 @@
 set -euo pipefail
 umask 077
 trap 'echo "Установка остановлена, см. ошибку выше." >&2' ERR
+runbooks=''   # --runbooks restart-nginx=nginx.service,restart-app=app.service (docs/runbooks.md)
 
 url='' id='' svc='' interval=30 agent_file='' pubkey='' allow_unsigned=0
 while [[ $# -gt 0 ]]; do
@@ -27,6 +28,7 @@ while [[ $# -gt 0 ]]; do
     --url) url=$2; shift 2;;
     --id) id=$2; shift 2;;
     --services) svc=$2; shift 2;;
+    --runbooks) runbooks=$2; shift 2;;
     --interval) interval=$2; shift 2;;
     --agent-file) agent_file=$2; shift 2;;   # локальный agent.mjs вместо загрузки с сервера
     --pubkey) pubkey=$2; shift 2;;           # публичный ключ релизов (строка base64 из stackwatch-release.pub)
@@ -146,6 +148,29 @@ AGENT_SERVICES=$svc
 ENV
 chmod 600 "$conf/agent.env"
 
+# --- Runbooks: локальный allowlist + polkit «restart только этих юнитов» для пользователя агента ---
+rb_credential=''
+if [[ -n "$runbooks" ]]; then
+  [[ "$runbooks" =~ ^[a-z0-9][a-z0-9_-]{0,47}=[A-Za-z0-9@._-]{1,128}\.service(,[a-z0-9][a-z0-9_-]{0,47}=[A-Za-z0-9@._-]{1,128}\.service){0,19}$ ]] || { echo '--runbooks: имя=юнит.service через запятую.' >&2; exit 1; }
+  json='{' units=''
+  IFS=',' read -ra pairs <<< "$runbooks"
+  for p in "${pairs[@]}"; do json+="\"${p%%=*}\":{\"restart\":\"${p#*=}\"},"; units+="\"${p#*=}\","; done
+  printf '%s}\n' "${json%,}" > "$conf/runbooks.json"; chmod 600 "$conf/runbooks.json"
+  install -d -m 755 /etc/polkit-1/rules.d
+  cat > /etc/polkit-1/rules.d/50-stackwatch-agent.rules <<RULES
+// Managed by StackWatch: агенту разрешён только restart перечисленных юнитов
+polkit.addRule(function(action, subject) {
+  if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "stackwatch-agent" &&
+      action.lookup("verb") == "restart" && [${units%,}].indexOf(action.lookup("unit")) >= 0) return polkit.Result.YES;
+});
+RULES
+  chmod 644 /etc/polkit-1/rules.d/50-stackwatch-agent.rules
+  echo 'AGENT_RUNBOOKS=1' >> "$conf/agent.env"
+  rb_credential="LoadCredential=runbooks:$conf/runbooks.json"
+else
+  rm -f "$conf/runbooks.json" /etc/polkit-1/rules.d/50-stackwatch-agent.rules
+fi
+
 cat > "$unit" <<UNIT
 # Managed by StackWatch push-agent installer
 [Unit]
@@ -159,6 +184,7 @@ DynamicUser=yes
 SupplementaryGroups=systemd-journal
 EnvironmentFile=$conf/agent.env
 LoadCredential=push_key:$conf/push.key
+$rb_credential
 ExecStart=$node_bin $root/agent.mjs
 Restart=always
 RestartSec=10
