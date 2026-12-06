@@ -10,6 +10,7 @@ import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
+import { HubMetrics, startHeartbeat } from './lib/hubmetrics.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -59,8 +60,15 @@ export async function createApp(options = {}) {
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
   const gateTokens = new GateTokens(store);
+  // Метрики самого хаба (/metrics) и предупреждения для наблюдателя (lib/hubmetrics.mjs)
+  const hubMetrics = new HubMetrics(store, database, { backups, dbWarnBytes: (Number(process.env.DB_WARN_MB) || 1024) * 1048576 });
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
   const startedAt = Date.now();
+  // Исправность хаба: общая для /healthz и heartbeat
+  const health = (now = Date.now()) => {
+    const overdue = store.all().filter(m => m.enabled && !inMaintenance(m, now) && now - (store.state(m.id).last_checked ?? m.created_at) > Math.max(120000, m.interval_seconds * 4000 + m.timeout_ms)).length;
+    return { ok: engine.running && now - (engine.lastTick ?? 0) < 15000 && !engine.lastError && overdue === 0, overdue };
+  };
   let origin;
   const failures = new Map();
   // TRUST_PROXY=1 только за своим обратным прокси (Caddy из compose.production.yaml):
@@ -112,6 +120,7 @@ export async function createApp(options = {}) {
       if (req.headers.host !== new URL(origin).host) throw new InputError('Недопустимый Host.', 403);
       const url = new URL(req.url, origin);
       const method = req.method;
+      if (url.pathname.startsWith('/api/ingest/')) { const t0 = process.hrtime.bigint(); res.once('finish', () => hubMetrics.observeIngest(res.statusCode, Number(process.hrtime.bigint() - t0) / 1e9)); }
       // Приём от push-агентов. Идёт ДО проверки Origin и cookie: агент не браузер,
       // он аутентифицируется подписью HMAC своим персональным ключом (lib/ingest.mjs).
       const ingest = url.pathname.match(/^\/api\/ingest\/([a-f\d-]{36})$/);
@@ -144,11 +153,14 @@ export async function createApp(options = {}) {
       if (!['GET', 'HEAD'].includes(method) && req.headers.origin !== origin) throw new InputError('Запрос разрешён только из этой панели.', 403);
       if (url.pathname === '/healthz' && method === 'GET') {
         if (!equal(req.headers.authorization ?? '', `Bearer ${healthToken}`)) throw new InputError('Требуется ключ наблюдателя.', 401);
-        const now = Date.now();
-        const overdue = store.all().filter(m => m.enabled && !inMaintenance(m, now) && now - (store.state(m.id).last_checked ?? m.created_at) > Math.max(120000, m.interval_seconds * 4000 + m.timeout_ms)).length;
-        const ok = engine.running && now - (engine.lastTick ?? 0) < 15000 && !engine.lastError && overdue === 0;
+        const now = Date.now(), { ok, overdue } = health(now);
         if (req.headers['x-pulsewatch-observer'] === 'watchdog') store.setSetting('watchdog_last_seen', now);
-        return json(res, ok ? 200 : 503, { service: 'pulsewatch', version: '2.0.0', ok, timestamp: now, last_tick: engine.lastTick, overdue });
+        return json(res, ok ? 200 : 503, { service: 'pulsewatch', version: '2.0.0', ok, timestamp: now, last_tick: engine.lastTick, overdue, warnings: hubMetrics.warnings(now), outbox: hubMetrics.outbox(now) });
+      }
+      if (url.pathname === '/metrics' && method === 'GET') {
+        if (!equal(req.headers.authorization ?? '', `Bearer ${healthToken}`)) throw new InputError('Требуется ключ наблюдателя.', 401);
+        res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+        return res.end(hubMetrics.prometheus({ engine }));
       }
       if (url.pathname === '/api/session' && method === 'GET') return json(res, 200, { required: Boolean(accessKey), logged_in: loggedIn(req) });
       if (url.pathname === '/api/login' && method === 'POST') {
@@ -251,7 +263,8 @@ export async function createApp(options = {}) {
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
   origin = publicOrigin || `http://${host === '::1' ? '[::1]' : host}:${server.address().port}`;
   if (options.startEngine !== false) engine.start();
-  return { origin, store, engine, server, notifications, backups, async close() { await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); store.close(); } };
+  const heartbeat = startHeartbeat({ url: options.heartbeatUrl ?? process.env.HEARTBEAT_URL ?? '', seconds: Number(process.env.HEARTBEAT_SECONDS) || 60, healthy: () => health().ok, fetchImpl: options.heartbeatFetch });
+  return { origin, store, engine, server, notifications, backups, hubMetrics, async close() { heartbeat?.stop(); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); store.close(); } };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
