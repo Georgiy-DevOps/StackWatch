@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { rng, value, header, mutate, mutateBytes, ITERATIONS, SEED, walkStrings } from './fuzz/gen.mjs';
+import { rng, value, header, mutate, mutateBytes, ITERATIONS, SEED, LONG_RUN, walkStrings } from './fuzz/gen.mjs';
 import { InputError } from '../lib/probe.mjs';
 import { sanitizeMetrics, resultFromMetrics, verify, sign } from '../lib/ingest.mjs';
 import { parseInfo } from '../lib/a2s.mjs';
@@ -140,7 +140,9 @@ test('fuzz: журнал хоста — sanitizeLogs и FTS-поиск не ло
   const store = new Store(path.join(dir, 'pulsewatch.sqlite'));
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const logs = new HostLogs(store), r = rng(SEED + 5), id = '00000000-0000-4000-8000-000000000001';
-  for (let i = 0; i < Math.min(ITERATIONS, 3000); i++) {
+  // Каждая итерация пишет в SQLite и FTS: в обычном CI держим её короткой, чтобы не отнимать CPU
+  // у параллельных тестов с таймаутами (реальный агент в push-agent.test.mjs)
+  for (let i = 0; i < (LONG_RUN ? ITERATIONS : 300); i++) {
     const ctx = `seed=${SEED + 5} iter=${i}`;
     const list = sanitizeLogs(r.next() < 0.8 ? mutate(r, METRICS.logs, r.int(1, 4)) : value(r));
     if (list) {

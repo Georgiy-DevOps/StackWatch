@@ -66,6 +66,8 @@ export function mutateBytes(r, buf) {
 }
 
 export const ITERATIONS = Math.max(1, Number(process.env.FUZZ_ITERATIONS) || 2000);
+// Явно заданный FUZZ_ITERATIONS (ночной прогон) снимает облегчённые лимиты для медленных целей
+export const LONG_RUN = Boolean(Number(process.env.FUZZ_ITERATIONS));
 export const SEED = Number(process.env.FUZZ_SEED) || 0x5eed;
 
 // Ни одного управляющего символа (кроме \n и \t, где они разрешены) в строках результата
