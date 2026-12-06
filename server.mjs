@@ -125,6 +125,9 @@ export async function createApp(options = {}) {
     ['/agent.mjs', ['agent.mjs', 'text/javascript; charset=utf-8']],
     ['/install/linux.sh', ['deploy/agent/install-linux.sh', 'text/x-shellscript; charset=utf-8']],
     ['/install/windows.ps1', ['deploy/agent/install-windows.ps1', 'text/plain; charset=utf-8']],
+    // Подпись агента и публичный ключ релизов (docs/signed-agent.md). Пока ключ не создан — 404.
+    ['/agent.mjs.minisig', ['deploy/release/agent.mjs.minisig', 'text/plain; charset=utf-8']],
+    ['/install/release.pub', ['deploy/release/stackwatch-release.pub', 'text/plain; charset=utf-8']],
     // Интерфейс Command Deck
     ['/next/app.js', ['public/next/app.js', 'text/javascript; charset=utf-8']], ['/next/style.css', ['public/next/style.css', 'text/css; charset=utf-8']]
   ]);
@@ -326,7 +329,8 @@ export async function createApp(options = {}) {
       if (!asset || !['GET', 'HEAD'].includes(method)) throw new InputError('Не найдено.', 404);
       if (url.pathname === '/' || url.pathname.startsWith('/next/')) res.setHeader('Content-Security-Policy', strictCsp);
       // Пути фиксированы в карте assets — пользовательский ввод в путь файла не попадает (нет path traversal)
-      const content = readFileSync(path.join(root, ...asset[0].split('/')));
+      let content;
+      try { content = readFileSync(path.join(root, ...asset[0].split('/'))); } catch (e) { if (e.code === 'ENOENT') throw new InputError('Не найдено.', 404); throw e; }
       res.writeHead(200, { 'Content-Type': asset[1], 'Content-Length': content.length });
       res.end(method === 'HEAD' ? undefined : content);
     } catch (e) {
