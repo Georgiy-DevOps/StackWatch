@@ -13,7 +13,7 @@ import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 
-const VERSION = '2.3.0';
+const VERSION = '2.3.1';
 const round = n => Math.round(Math.min(100, Math.max(0, n)) * 10) / 10;
 const digest = v => createHash('sha256').update(v).digest();
 const diskPath = process.env.AGENT_DISK_PATH ?? path.parse(process.cwd()).root;
@@ -118,17 +118,25 @@ async function windowsLogs(windowSeconds) {
   try { const data = JSON.parse(out); return { logs: (Array.isArray(data) ? data : [data]).map(l => ({ ...l, message: redactLog(l.message ?? '').slice(0, 300) })) }; } catch { return null; }
 }
 
-async function linuxExtras() {
-  const disks = [];
-  const seen = new Set();
-  for (const line of readFileSync('/proc/mounts', 'utf8').split('\n')) {
-    const [dev, mount, fs, opts = ''] = line.split(' ');
-    // read-only тома не заполняются — не даём им поднимать «худший диск»
-    if (!REAL_FS.has(fs) || seen.has(dev) || mount?.startsWith('/snap/') || opts.split(',').includes('ro')) continue;
-    seen.add(dev);
-    try { disks.push({ mount: mount.replace(/\\040/g, ' '), ...diskSample(mount.replace(/\\040/g, ' ')) }); } catch { /* нет доступа к точке монтирования */ }
-    if (disks.length >= 32) break;
+// Тома из /proc/mounts. Агент работает в systemd-песочнице (ProtectSystem=strict, PrivateTmp):
+// там весь корень перемонтирован «ro», а /tmp и /var/tmp — bind-маунты того же устройства.
+// Поэтому: на одно устройство — один том с самым коротким путём (/ вместо /var/tmp),
+// а флаг ro учитываем, только если корень не read-only (то есть песочницы нет).
+function linuxDisks(mountsText) {
+  const rows = mountsText.split('\n').map(line => { const [dev, mount, fs, opts = ''] = line.split(' '); return { dev, mount: (mount ?? '').replace(/\\040/g, ' '), fs, ro: opts.split(',').includes('ro') }; })
+    .filter(r => r.dev && r.mount.startsWith('/') && REAL_FS.has(r.fs) && !r.mount.startsWith('/snap/'));
+  const sandboxed = rows.some(r => r.mount === '/' && r.ro);
+  const best = new Map();
+  for (const r of rows) {
+    if (r.ro && !sandboxed) continue; // настоящий read-only том не заполняется — не поднимает «худший диск»
+    const cur = best.get(r.dev);
+    if (!cur || r.mount.length < cur.length) best.set(r.dev, r.mount);
   }
+  return [...best.values()].sort((a, b) => a.length - b.length || a.localeCompare(b)).slice(0, 32);
+}
+
+async function linuxExtras() {
+  const disks = linuxDisks(readFileSync('/proc/mounts', 'utf8')).map(mount => { try { return { mount, ...diskSample(mount) }; } catch { return null; } }).filter(Boolean);
   const extras = { disks, load: os.loadavg().map(v => Math.round(v * 100) / 100), pending_reboot: existsSync('/run/reboot-required') };
   const failed = await run('systemctl', ['--failed', '--no-legend', '--plain', '--type=service']);
   if (failed !== null) extras.failed_units = failed.split('\n').map(l => l.trim().split(/\s+/)[0]).filter(Boolean).slice(0, 64);

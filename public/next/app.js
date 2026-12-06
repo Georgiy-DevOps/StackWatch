@@ -215,7 +215,7 @@ function feed() {
     const open = !i.ended_at, kind = open ? (i.severity === 'down' ? 'crit' : 'warn') : 'ok';
     return h('li', { class: kind },
       h('time', {}, fmtTime(i.started_at)),
-      h('div', {}, h('strong', {}, clip(i.name, 40)), ' ', h('span', { class: 'verb' }, open ? (i.severity === 'down' ? 'упал' : 'деградировал') : 'восстановлен'),
+      h('div', {}, h('strong', {}, clip(i.name, 40)), ' ', h('span', { class: 'verb' }, open ? (i.severity === 'down' ? 'упал' : 'деградировал') : i.closure === 'removed' ? 'удалён' : ['changed', 'paused', 'maintenance'].includes(i.closure) ? 'закрыт' : 'восстановлен'),
         kids.get(i.id) ? h('span', { class: 'verb', title: all.filter(c => c.parent_id === i.id && !c.ended_at).map(c => clip(c.name, 40)).join(', ') }, ` · +${kids.get(i.id)} связанных`) : null,
         h('p', {}, clip(i.detail, 90)),
         open ? (i.acknowledged ? h('span', { class: 'acked' }, 'принят') : h('button', { type: 'button', class: 'ack', 'data-ack': i.id }, 'Принять')) : null),
@@ -298,20 +298,23 @@ function minimap() {
 // Таймлайн инцидентов за 24 ч: полоса на хост, отрезки = инциденты. «Реплей боя»: что упало первым.
 function timeline() {
   const now = state.now ?? Date.now(), from = now - 86400000;
-  const list = (state.incidents ?? []).filter(i => (i.ended_at ?? now) >= from);
+  // Строка таймлайна — по id проверки, а не по имени: новый хост с тем же именем не наследует
+  // историю удалённого. Инциденты удалённых хостов (closure=removed, нет в monitors) не рисуем.
+  const live = new Map(state.monitors.map(m => [m.id, m]));
+  const list = (state.incidents ?? []).filter(i => (i.ended_at ?? now) >= from && i.closure !== 'removed' && (demo || live.has(i.monitor_id)));
   if (!list.length) return [h('p', { class: 'muted' }, 'За сутки инцидентов не было.')];
   const byHost = new Map();
-  for (const i of list) { const k = String(i.name); if (!byHost.has(k)) byHost.set(k, []); byHost.get(k).push(i); }
+  for (const i of list) { const k = String(demo ? i.name : i.monitor_id); if (!byHost.has(k)) byHost.set(k, []); byHost.get(k).push(i); }
   const rows = [...byHost].sort((a, b) => Math.min(...a[1].map(i => i.started_at)) - Math.min(...b[1].map(i => i.started_at))).slice(0, 12);
   const pos = ts => Math.max(0, Math.min(100, (ts - from) / 864000)); // % от суток
   const axis = h('div', { class: 'tl-axis' }, [0, 4, 8, 12, 16, 20, 24].map(hh => { const t = h('span', {}, hh === 24 ? 'сейчас' : fmtTime(from + hh * 3600000)); t.style.setProperty('--x', `${hh / 24 * 100}%`); return t; }));
-  return [...rows.map(([name, incs]) => h('div', { class: 'tl-row' }, h('span', { class: 'tl-name', title: clip(name, 80) }, clip(name, 22)),
+  return [...rows.map(([key, incs]) => { const name = live.get(key)?.name ?? incs[0].name; return h('div', { class: 'tl-row' }, h('span', { class: 'tl-name', title: clip(name, 80) }, clip(name, 22)),
     h('div', { class: 'tl-track' }, incs.map(i => {
       const a = pos(Math.max(i.started_at, from)), b = pos(i.ended_at ?? now);
       const seg = h('i', { class: `${i.severity === 'down' ? 'crit' : 'warn'}${i.ended_at ? '' : ' open'}`, title: `${fmtTime(i.started_at)}–${i.ended_at ? fmtTime(i.ended_at) : 'сейчас'} · ${clip(i.detail, 80)}` });
       seg.style.setProperty('--a', `${a}%`); seg.style.setProperty('--w', `${Math.max(0.6, b - a)}%`);
       return seg;
-    })))), axis];
+    }))); }), axis];
 }
 
 // Игровые серверы: проверки типа game (A2S_INFO). Онлайн, карта, пинг; клик — окно хоста.
