@@ -10,6 +10,7 @@ import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
 import { GateTokens, gateHosts } from './lib/gate.mjs';
+import { Mtls, normalizeFingerprint } from './lib/mtls.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -59,6 +60,8 @@ export async function createApp(options = {}) {
   const webhookToken = options.webhookToken ?? process.env.ALERT_WEBHOOK_TOKEN ?? '';
   const backups = new Backups(store, dataDir, { directory: options.backupDir ?? process.env.BACKUP_DIR, hours: Math.max(1, Math.min(168, Number(process.env.BACKUP_HOURS) || 24)), keep: Math.max(1, Math.min(30, Number(process.env.BACKUP_KEEP) || 7)), runtimeConfig: { HOST: host, PORT: port, PUBLIC_ORIGIN: publicOrigin, ACCESS_KEY: accessKey, HEALTH_TOKEN: healthToken, ALERT_WEBHOOK_URL: webhook, ALERT_WEBHOOK_TOKEN: webhookToken, RETENTION_DAYS: retentionDays } });
   const gateTokens = new GateTokens(store);
+  // mTLS для агентов (lib/mtls.mjs): отдельный порт, по умолчанию выключен
+  const mtls = options.mtls instanceof Mtls ? options.mtls : new Mtls(store, { mode: options.mtlsMode ?? process.env.MTLS_MODE ?? 'off', port: options.mtlsPort ?? process.env.MTLS_PORT, cert: options.mtlsCert ?? process.env.MTLS_CERT, key: options.mtlsKey ?? process.env.MTLS_KEY, ca: options.mtlsCa ?? process.env.MTLS_CA });
   const engine = new Engine(store, { webhook, webhookToken, retentionDays, notifications, backups: options.autoBackup === false ? null : backups, sender: options.notificationSender });
   const startedAt = Date.now();
   let origin;
@@ -101,7 +104,7 @@ export async function createApp(options = {}) {
   ]);
   // /next не использует inline-стили и innerHTML: строгая CSP + Trusted Types как защита от XSS через данные агентов.
   const strictCsp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
-  const server = http.createServer(async (req, res) => {
+  const handler = async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -109,8 +112,11 @@ export async function createApp(options = {}) {
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     try {
       // Only the configured hostname is accepted: protects local control APIs from DNS rebinding.
-      if (req.headers.host !== new URL(origin).host) throw new InputError('Недопустимый Host.', 403);
+      // mTLS-листенер (свой порт) обслуживает только приём от агентов; Host там другой, а браузер
+      // без клиентского сертификата нашего CA до HTTP не доходит — DNS rebinding неприменим.
+      if (!req.socket.swMtls && req.headers.host !== new URL(origin).host) throw new InputError('Недопустимый Host.', 403);
       const url = new URL(req.url, origin);
+      if (req.socket.swMtls && !/^\/api\/ingest\/[a-f\d-]{36}$/.test(url.pathname)) throw new InputError('Не найдено.', 404);
       const method = req.method;
       // Приём от push-агентов. Идёт ДО проверки Origin и cookie: агент не браузер,
       // он аутентифицируется подписью HMAC своим персональным ключом (lib/ingest.mjs).
@@ -125,6 +131,8 @@ export async function createApp(options = {}) {
         const ts = verify({ key: m.push_key, monitorId: m.id, timestamp: req.headers['x-stackwatch-timestamp'], signature: req.headers['x-stackwatch-signature'], rawBody: raw, lastPushTs: store.state(m.id)?.last_push ?? 0 });
         let data; try { data = JSON.parse(raw.toString('utf8')); } catch { throw new InputError('Некорректный JSON.'); }
         const metrics = sanitizeMetrics(data);
+        // Привязка сертификата к проверке (CN = id) и режим required — после HMAC, до записи
+        mtls.check(req.socket, m.id);
         store.markPush(m.id, ts);
         // Первый security-пакет становится эталоном («нормой»): дальше тревожат только отличия от него
         if (!m.security_baseline && metrics.security?.listen_ports && metrics.security?.admins) {
@@ -214,6 +222,15 @@ export async function createApp(options = {}) {
           store.setSecurityBaseline(accept[1], { ports: sec.listen_ports, admins: sec.admins, at: Date.now() });
           return json(res, 200, { ok: true });
         }
+        // mTLS: статус, пин отпечатка на проверку и отзыв сертификата — только из админской сессии
+        const mtlsRoute = url.pathname.match(/^\/api\/monitors\/([a-f\d-]{36})\/mtls$/);
+        if (mtlsRoute) {
+          if (!store.get(mtlsRoute[1])) throw new InputError('Сервер не найден.', 404);
+          if (method === 'GET') return json(res, 200, mtls.status(mtlsRoute[1]));
+          if (method === 'PUT') { const b = await body(req); return json(res, 200, { pinned: mtls.pin(mtlsRoute[1], normalizeFingerprint(b?.fingerprint)) }); }
+          if (method === 'DELETE') return json(res, 200, { pinned: mtls.pin(mtlsRoute[1], null) });
+        }
+        if (url.pathname === '/api/mtls/revoke' && method === 'POST') { const b = await body(req); return json(res, 200, { revoked: mtls.revoke(b?.fingerprint) }); }
         const rotate = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/push-key$/);
         if (rotate && method === 'POST') { const key = newPushKey(); store.rotatePushKey(rotate[1], key); return json(res, 200, { push_key: key }); }
         if (url.pathname === '/api/check' && method === 'POST') { let count = 0; for (const m of store.all()) if (engine.request(m.id)) count++; return json(res, 202, { queued: count }); }
@@ -246,12 +263,14 @@ export async function createApp(options = {}) {
       else res.end();
       if (!e.status) console.error('Request error:', e.message);
     }
-  });
+  };
+  const server = http.createServer(handler);
   server.requestTimeout = 15000; server.headersTimeout = 10000;
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, host, resolve); });
+  await mtls.listen(host, handler);
   origin = publicOrigin || `http://${host === '::1' ? '[::1]' : host}:${server.address().port}`;
   if (options.startEngine !== false) engine.start();
-  return { origin, store, engine, server, notifications, backups, async close() { await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); store.close(); } };
+  return { origin, store, engine, server, notifications, backups, async close() { await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); await mtls.close(); store.close(); }, mtls };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
