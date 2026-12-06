@@ -1,0 +1,35 @@
+name: fuzz
+
+# Долгий прогон фаззинга сетевых парсеров: каждую ночь с новым seed.
+# Обычный CI гоняет те же тесты коротко (2000 итераций, фиксированный seed).
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: 'Итераций на цель'
+        default: '100000'
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - name: Fuzz
+        env:
+          # seed = номер запуска: упавший прогон воспроизводится локально тем же FUZZ_SEED
+          FUZZ_SEED: ${{ github.run_number }}
+          FUZZ_ITERATIONS: ${{ inputs.iterations || '100000' }}
+        run: |
+          echo "FUZZ_SEED=$FUZZ_SEED FUZZ_ITERATIONS=$FUZZ_ITERATIONS"
+          node --test test/fuzz.test.mjs
