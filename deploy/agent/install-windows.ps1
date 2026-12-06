@@ -26,7 +26,9 @@ param(
   [ValidateRange(10, 3600)][int]$Interval = 30,
   [string]$AgentFile = '',
   [ValidatePattern('^(RW[A-Za-z0-9+/]{54})?$')][string]$PubKey = '',
-  [switch]$AllowUnsigned
+  [switch]$AllowUnsigned,
+  # Не ставить задачу автообновления агента (docs/auto-update.md)
+  [switch]$NoAutoUpdate
 )
 $ErrorActionPreference = 'Stop'
 
@@ -141,3 +143,27 @@ Start-Sleep -Seconds 5
 $state = (Get-ScheduledTask -TaskName $task).State
 if ($state -ne 'Running') { throw "Агент не запустился (состояние: $state). Проверьте: & '$node' '$root\agent.mjs' --collect-once" }
 Write-Host 'Агент запущен. Через ~30 с хост появится в панели как «на связи».'
+
+# --- Автообновление (docs/auto-update.md) ---
+# Задача от SYSTEM раз в сутки: берёт у хаба подписанный agent.mjs, проверяет ключом, закреплённым в
+# Program Files (писать туда может только администратор), запрещает откат, атомарно подменяет файл и
+# перезапускает задачу агента; агент не поднялся — возвращает прежний файл. Без закреплённого ключа не ставится.
+$updTask = 'StackWatch Agent Update'
+Unregister-ScheduledTask -TaskName $updTask -Confirm:$false -ErrorAction SilentlyContinue
+if ((Test-Path $pin) -and -not $NoAutoUpdate) {
+  $updLauncher = Join-Path $root 'update-agent.cmd'
+  @"
+@echo off
+rem AGENT_AUTO_UPDATE=0 выключает автообновление
+set AGENT_AUTO_UPDATE=1
+set STACKWATCH_URL=$Url
+set AGENT_CONF_DIR=$root
+"$node" "$root\agent.mjs" --self-update
+"@ | Set-Content -Path $updLauncher -Encoding ascii
+  $updAction = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c `"$updLauncher`""
+  $updTrigger = New-ScheduledTaskTrigger -Daily -At '02:30' -RandomDelay (New-TimeSpan -Hours 1)
+  $updSettings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+  $updWho = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+  Register-ScheduledTask -TaskName $updTask -Action $updAction -Trigger $updTrigger -Settings $updSettings -Principal $updWho | Out-Null
+  Write-Host 'Автообновление агента: ежедневно в 02:30 (+ до часа случайно). Отключить: -NoAutoUpdate при установке.'
+} elseif (-not (Test-Path $pin)) { Write-Warning 'Автообновление не включено: агент установлен без подписи (нет закреплённого ключа).' }

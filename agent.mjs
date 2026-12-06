@@ -8,12 +8,12 @@
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
-import { existsSync, readFileSync, readdirSync, statSync, statfsSync, writeFileSync, renameSync } from 'node:fs';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, readdirSync, statSync, statfsSync, writeFileSync, renameSync, copyFileSync, rmSync, openSync, fsyncSync, closeSync } from 'node:fs';
+import { createHash, createHmac, timingSafeEqual, createPublicKey, verify as verifySig } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 
-const VERSION = '2.4.0';
+const VERSION = '2.5.0';
 const round = n => Math.round(Math.min(100, Math.max(0, n)) * 10) / 10;
 const digest = v => createHash('sha256').update(v).digest();
 const diskPath = process.env.AGENT_DISK_PATH ?? path.parse(process.cwd()).root;
@@ -707,6 +707,104 @@ function startPull() {
   for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { clearInterval(timer); server.close(() => process.exit(0)); });
 }
 
+// ================= самообновление (помощник stackwatch-agent-update) =================
+// Сам агент работает в песочнице (DynamicUser, ProtectSystem=strict) и свой файл менять не может —
+// и не должен. Обновляет отдельный короткоживущий помощник по таймеру (Linux: systemd oneshot от root
+// с записью только в каталог агента и конфиг; Windows: задача от SYSTEM). Как патчер лаунчера:
+//   1) берёт у хаба /agent.mjs.minisig и сравнивает версию с установленной (дёшево, без скачивания кода);
+//   2) скачивает /agent.mjs, проверяет подпись ЗАКРЕПЛЁННЫМ ключом (release.pub, не с хаба) и запрет отката;
+//   3) node --check, атомарная замена (tmp + rename), предыдущая версия остаётся agent.prev.mjs;
+//   4) перезапуск агента и проверка, что он жив; нет — возврат прежнего файла и пометка версии как плохой.
+// Выключатель: AGENT_AUTO_UPDATE=0 в agent.env (Linux) / update-agent.cmd (Windows).
+const UPDATE_SIG_MAX = 4096, UPDATE_CODE_MAX = 4 * 1024 * 1024;
+const semverNewer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; };
+const SEMVER = /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/;
+
+function verifyAgentRelease(pubText, code, sigText, minVersion) {
+  const line = String(pubText).split(/\r?\n/).map(l => l.trim()).find(l => l && !l.startsWith('untrusted comment:'));
+  const pb = Buffer.from(line ?? '', 'base64');
+  if (pb.length !== 42 || pb.subarray(0, 2).toString() !== 'Ed') throw Error('Некорректный закреплённый ключ.');
+  const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), pb.subarray(10)]), format: 'der', type: 'spki' });
+  const L = String(sigText).split(/\r?\n/);
+  if (L.length < 4 || !L[2].startsWith('trusted comment: ')) throw Error('Некорректная подпись.');
+  const sb = Buffer.from(L[1], 'base64');
+  if (sb.length !== 74 || sb.subarray(0, 2).toString() !== 'ED') throw Error('Некорректная подпись.');
+  if (!sb.subarray(2, 10).equals(pb.subarray(2, 10))) throw Error('Подпись сделана другим ключом.');
+  const sig = sb.subarray(10);
+  if (!verifySig(null, createHash('blake2b512').update(code).digest(), key, sig)) throw Error('Подпись agent.mjs неверна.');
+  const t = L[2].slice('trusted comment: '.length);
+  if (!verifySig(null, Buffer.concat([sig, Buffer.from(t)]), key, Buffer.from(L[3], 'base64'))) throw Error('Подпись комментария неверна.');
+  const f = Object.fromEntries(t.split(/\s+/).map(p => p.split('=')).filter(p => p.length === 2));
+  if (f.file !== 'agent.mjs' || !SEMVER.test(f.version ?? '')) throw Error('Подпись не для agent.mjs.');
+  if (!semverNewer(f.version, minVersion)) throw Error(`Версия ${f.version} не новее установленной ${minVersion} — откат запрещён.`);
+  if (!code.toString().includes(`const VERSION = '${f.version}'`)) throw Error('Версия в подписи не совпадает с кодом.');
+  return f.version;
+}
+
+async function fetchLimited(url, max) {
+  const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(30000), headers: { 'User-Agent': `StackWatch-Agent/${VERSION} updater` } });
+  if (!res.ok) throw Error(`${url.pathname}: HTTP ${res.status}`);
+  if (Number(res.headers.get('content-length') ?? 0) > max) throw Error(`${url.pathname}: слишком большой ответ.`);
+  const chunks = []; let size = 0;
+  for await (const c of res.body) { size += c.length; if (size > max) throw Error(`${url.pathname}: слишком большой ответ.`); chunks.push(c); }
+  return Buffer.concat(chunks);
+}
+
+const writeDurable = (file, data, mode) => { const fd = openSync(file, 'w', mode); try { writeFileSync(fd, data); fsyncSync(fd); } finally { closeSync(fd); } };
+
+// Перезапуск и проверка «жив ли агент» — через менеджер служб ОС; команды фиксированы, без shell
+const serviceOps = process.platform === 'win32' ? {
+  restart: async () => { await run('schtasks.exe', ['/End', '/TN', 'StackWatch Agent']); return (await run('schtasks.exe', ['/Run', '/TN', 'StackWatch Agent'])) !== null; },
+  alive: async () => /"Running"/.test(await run('schtasks.exe', ['/Query', '/TN', 'StackWatch Agent', '/FO', 'CSV', '/NH']) ?? '')
+} : {
+  restart: async () => (await run('systemctl', ['try-restart', 'stackwatch-agent.service'])) !== null,
+  // active и ни одного автоматического рестарта (упавший агент systemd перезапускает каждые 10 с)
+  alive: async () => /ActiveState=active/.test(await run('systemctl', ['show', '-p', 'ActiveState', 'stackwatch-agent.service']) ?? '') && /NRestarts=0\b/.test(await run('systemctl', ['show', '-p', 'NRestarts', 'stackwatch-agent.service']) ?? '')
+};
+
+async function selfUpdate({ ops = serviceOps, settleMs = 1000 * Math.max(1, Math.min(120, Number(process.env.AGENT_UPDATE_SETTLE_SECONDS) || 20)) } = {}) {
+  const log = m => console.log(`[update] ${m}`);
+  if (process.env.AGENT_AUTO_UPDATE === '0') return log('AGENT_AUTO_UPDATE=0 — автообновление выключено.'), 0;
+  const self = path.resolve(process.argv[1]), dir = path.dirname(self);
+  const conf = process.env.AGENT_CONF_DIR || (process.platform === 'win32' ? dir : '/etc/stackwatch-agent');
+  const pinFile = path.join(conf, 'release.pub'), verFile = path.join(conf, 'release.version'), badFile = path.join(conf, 'update.bad');
+  if (!existsSync(pinFile)) return log(`Нет закреплённого ключа ${pinFile} — ставлю только подписанные версии; переустановите агент с подписью.`), 0;
+  const base = new URL(process.env.AGENT_UPDATE_URL || process.env.STACKWATCH_URL || '');
+  const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname);
+  if (base.protocol !== 'https:' && !(base.protocol === 'http:' && loopback)) throw Error('Адрес хаба должен быть https://');
+  const read = f => { try { return readFileSync(f, 'utf8').trim(); } catch { return ''; } };
+  const pinned = SEMVER.test(read(verFile)) ? read(verFile) : '0.0.0';
+  const installed = semverNewer(pinned, VERSION) ? pinned : VERSION;
+
+  const sig = await fetchLimited(new URL('/agent.mjs.minisig', base.origin), UPDATE_SIG_MAX);
+  // Предварительный взгляд на версию (без доверия): не качаем код, если обновлять нечего
+  const offered = /^trusted comment: .*\bversion=(\d+\.\d+\.\d+)/m.exec(sig.toString())?.[1] ?? '';
+  if (!SEMVER.test(offered) || !semverNewer(offered, installed)) return log(`Установлена актуальная версия ${installed}.`), 0;
+  if (read(badFile) === offered) return log(`${offered} уже откатывалась после неудачного запуска — жду следующей версии.`), 0;
+  const code = await fetchLimited(new URL('/agent.mjs', base.origin), UPDATE_CODE_MAX);
+  const version = verifyAgentRelease(readFileSync(pinFile, 'utf8'), code, sig.toString(), installed);
+  log(`Подпись ${version} верна, устанавливаю (было ${installed}).`);
+
+  const next = path.join(dir, 'agent.new.mjs'), prev = path.join(dir, 'agent.prev.mjs');
+  writeDurable(next, code, 0o644);
+  if (await run(process.execPath, ['--check', next]) === null) { rmSync(next, { force: true }); throw Error('Новый agent.mjs не прошёл node --check.'); }
+  copyFileSync(self, prev);
+  renameSync(next, self); // атомарно: агент при перезапуске видит либо старый, либо новый файл целиком
+  writeDurable(verFile, version, 0o600);
+
+  const rollback = async reason => {
+    renameSync(prev, self); writeDurable(verFile, pinned === '0.0.0' ? VERSION : pinned, 0o600); writeDurable(badFile, version, 0o600);
+    await ops.restart();
+    throw Error(`${reason} — вернул ${installed}, версия ${version} помечена как неудачная.`);
+  };
+  if (!await ops.restart()) await rollback('Не удалось перезапустить агента');
+  await new Promise(r => setTimeout(r, settleMs));
+  if (!await ops.alive()) await rollback('Новый агент не держится запущенным');
+  rmSync(badFile, { force: true });
+  log(`Готово: агент обновлён ${installed} -> ${version}.`);
+  return 0;
+}
+
 if (process.argv.includes('--fim-manifest')) {
   // Режим помощника (таймер stackwatch-fim): только скан и запись манифеста, без сети.
   // Запись атомарная (tmp + rename), права 0644: внутри только пути и хеши, без содержимого.
@@ -717,6 +815,8 @@ if (process.argv.includes('--fim-manifest')) {
   writeFileSync(tmp, JSON.stringify({ version: VERSION, at: Date.now(), ...fimScan(), sshd: sshdSettings(SSHD_CONFIG) }), { mode: 0o644 });
   renameSync(tmp, out);
   process.exit(0);
+} else if (process.argv.includes('--self-update')) {
+  selfUpdate().then(code => process.exit(code), e => { console.error(`[update] ОШИБКА: ${e.message}`); process.exit(1); });
 } else if (process.argv.includes('--collect-once')) {
   // Диагностика на хосте: что именно агент отправит (ключ не нужен)
   cpuSample(); setTimeout(async () => { console.log(JSON.stringify(await collect(), null, 2)); process.exit(0); }, 1000);
