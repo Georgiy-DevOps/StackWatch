@@ -6,13 +6,14 @@
 //    Нужны STACKWATCH_URL, MONITOR_ID и ключ (PUSH_KEY_FILE, $CREDENTIALS_DIRECTORY/push_key или PUSH_KEY).
 //  - pull (совместимость): HTTP /health на AGENT_HOST:AGENT_PORT с Bearer AGENT_TOKEN.
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
-import { existsSync, readFileSync, statfsSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, statfsSync, writeFileSync, renameSync } from 'node:fs';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const round = n => Math.round(Math.min(100, Math.max(0, n)) * 10) / 10;
 const digest = v => createHash('sha256').update(v).digest();
 const diskPath = process.env.AGENT_DISK_PATH ?? path.parse(process.cwd()).root;
@@ -107,6 +108,16 @@ function linuxAdmins() {
     return [...members].sort();
   } catch { return null; }
 }
+// Успешные входы SSH и sudo за интервал — для детекта аномалий на хабе.
+// Из sudo берём только «кто → под кем», без команды: в аргументах бывают пароли.
+async function linuxLogins(windowSeconds) {
+  const since = `--since=-${Math.max(10, windowSeconds)}s`, out = {};
+  const ssh = await run('journalctl', ['--no-pager', '-q', '-o', 'cat', since, '_COMM=sshd', '_COMM=sshd-session']);
+  if (ssh !== null) out.logins = ssh.split('\n').map(l => /Accepted (publickey|password|keyboard-interactive)\S* for (\S+) from ([\da-fA-F.:]+) port/.exec(l)).filter(Boolean).map(m => ({ method: m[1].split('/')[0], user: m[2], ip: m[3] })).slice(0, 20);
+  const sudo = await run('journalctl', ['--no-pager', '-q', '-o', 'cat', since, '_COMM=sudo']);
+  if (sudo !== null) out.sudo = sudo.split('\n').map(l => /^\s*(\S+) : .*;\s*USER=(\S+)\s*;/.exec(l)).filter(Boolean).map(m => ({ user: m[1], as: m[2] })).slice(0, 20);
+  return out;
+}
 async function linuxSecurity(windowSeconds) {
   const sec = { listen_ports: linuxListenPorts(), admins: linuxAdmins() };
   const fw = await run('systemctl', ['is-active', 'ufw']);
@@ -119,6 +130,99 @@ async function linuxSecurity(windowSeconds) {
     sec.failed_ips = [...new Set(fails.map(l => l.match(/from ([\da-fA-F.:]+) port/)?.[1]).filter(Boolean))].slice(0, 10);
   }
   return sec;
+}
+
+// --- HIDS-lite: контроль целостности (FIM) ---
+// Как античит, который сверяет хеши файлов клиента: фиксируем отпечатки критичных файлов,
+// а сервер сравнивает их с эталоном. Агент только читает, ничего не исправляет.
+//  - файл читается → SHA-256 содержимого (h:);
+//  - файла не прочитать (0600 root), но stat доступен → отпечаток размера/mtime/ctime/прав/владельца (s:);
+//    ctime меняется при любой записи и не выставляется из userspace без смены часов;
+//  - каталог закрыт целиком (/root, ~/.ssh 0700) → путь попадает в gaps: «здесь мы слепы».
+// Закрыть gaps без root-агента: таймер stackwatch-fim (deploy/agent) с одной capability
+// CAP_DAC_READ_SEARCH и без сети пишет манифест в /run/stackwatch-fim, агент его читает.
+const FIM_MAX = 300;
+const FIM_MANIFEST = process.env.AGENT_FIM_MANIFEST ?? '/run/stackwatch-fim/manifest.json';
+const FIM_RULES = [
+  ['/etc/ssh', /^sshd_config$/], ['/etc/ssh/sshd_config.d', /\.conf$/],
+  ['/etc', /^(sudoers|passwd|group|shadow|gshadow|crontab|ld\.so\.preload|ld\.so\.conf|hosts\.allow|environment)$/],
+  ['/etc/sudoers.d', /^[^.~][^~]*$/], ['/etc/cron.d', /^[^.~][^~]*$/], ['/var/spool/cron/crontabs', /^[^.~]/],
+  ['/etc/pam.d', /^(sshd|sudo|su|login|common-auth|common-account|common-session|system-auth|password-auth)$/],
+  ['/etc/systemd/system', /\.(service|timer|socket|path)$/],
+  ['/root/.ssh', /^authorized_keys2?$/]
+];
+function fimSig(file) {
+  const st = statSync(file);
+  if (!st.isFile()) return null;
+  if (st.size <= 1 << 20) {
+    try { return `h:${createHash('sha256').update(readFileSync(file)).digest('hex').slice(0, 32)}`; } catch (e) { if (e.code !== 'EACCES' && e.code !== 'EPERM') throw e; }
+  }
+  return `s:${createHash('sha256').update(`${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.mode}:${st.uid}:${st.gid}`).digest('hex').slice(0, 32)}`;
+}
+function fimScan(rules = FIM_RULES) {
+  const entries = new Map(), gaps = [];
+  const dirs = [...rules];
+  // Домашние каталоги: authorized_keys всех пользователей (ProtectHome=read-only разрешает чтение)
+  try { for (const u of readdirSync('/home')) if (/^[\w.-]{1,64}$/.test(u)) dirs.push([`/home/${u}/.ssh`, /^authorized_keys2?$/]); } catch { /* нет /home */ }
+  try { for (const d of readdirSync('/etc/systemd/system')) if (/^[\w@.-]+\.service\.d$/.test(d)) dirs.push([`/etc/systemd/system/${d}`, /\.conf$/]); } catch { /* нет systemd */ }
+  for (const [dir, re] of dirs) {
+    let names;
+    try { names = readdirSync(dir); } catch (e) { if (e.code === 'EACCES' || e.code === 'EPERM') gaps.push(dir); continue; }
+    for (const name of names.sort()) {
+      if (!re.test(name) || entries.size >= FIM_MAX) continue;
+      const file = `${dir}/${name}`;
+      try { const sig = fimSig(file); if (sig) entries.set(file, sig); } catch (e) { if (e.code === 'EACCES' || e.code === 'EPERM') gaps.push(file); }
+    }
+  }
+  return { entries: [...entries], gaps: gaps.slice(0, 32) };
+}
+let fimCache = null;
+function linuxFim() {
+  const now = Date.now();
+  // Манифест от привилегированного помощника: свежий (до 2 ч) и не доступный на запись всем
+  try {
+    const st = statSync(FIM_MANIFEST);
+    if (st.isFile() && !(st.mode & 0o022) && now - st.mtimeMs < 7200000) {
+      const m = JSON.parse(readFileSync(FIM_MANIFEST, 'utf8'));
+      if (Array.isArray(m.entries)) return { entries: m.entries.slice(0, FIM_MAX), gaps: Array.isArray(m.gaps) ? m.gaps.slice(0, 32) : [], source: 'helper' };
+    }
+  } catch { /* помощника нет — сканируем сами */ }
+  if (!fimCache || now - fimCache.at > 300000) fimCache = { at: now, ...fimScan(), source: 'agent' };
+  return { entries: fimCache.entries, gaps: fimCache.gaps, source: fimCache.source };
+}
+
+// --- Пакеты для проверки по CVE (Debian/Ubuntu) ---
+// Отправляем исходные (source) пакеты: по ним индексированы Debian/Ubuntu-адвайзори в OSV.
+// Список шлём редко: при изменении или раз в 6 часов. Сверку с базой CVE делает хаб (опционально).
+function osEcosystem() {
+  try {
+    const t = readFileSync('/etc/os-release', 'utf8');
+    const id = t.match(/^ID="?([^"\n]+)/m)?.[1], ver = t.match(/^VERSION_ID="?([^"\n]+)/m)?.[1], pretty = t.match(/^VERSION="?([^"\n]+)/m)?.[1] ?? '';
+    if (id === 'debian' && /^\d+$/.test(ver ?? '')) return `Debian:${ver}`;
+    if (id === 'ubuntu' && /^\d\d\.\d\d$/.test(ver ?? '')) return `Ubuntu:${ver}${/LTS/.test(pretty) ? ':LTS' : ''}`;
+  } catch { /* нет os-release */ }
+  return null;
+}
+let pkgCache = null, pkgSent = { digest: null, at: 0 };
+async function linuxPackages() {
+  const now = Date.now();
+  if (!pkgCache || now - pkgCache.at > 3600000) {
+    const ecosystem = osEcosystem();
+    let list = null, updates = null;
+    if (ecosystem) {
+      const out = await run('dpkg-query', ['-W', '-f', '${db:Status-Abbrev}\t${source:Package}\t${source:Version}\n']);
+      if (out) {
+        const set = new Map();
+        for (const line of out.split('\n')) { const [st, name, ver] = line.split('\t'); if (st?.startsWith('ii') && name && ver) set.set(`${name}\t${ver}`, [name, ver]); }
+        list = [...set.values()].sort((a, b) => a[0].localeCompare(b[0])).slice(0, 5000);
+      }
+      // Ожидающие security-обновления: симуляция apt без блокировок и записи
+      const sim = await run('apt-get', ['-s', '-o', 'Debug::NoLocking=1', 'dist-upgrade']);
+      if (sim !== null) updates = sim.split('\n').filter(l => /^Inst /.test(l) && /-security/i.test(l)).length;
+    }
+    pkgCache = { at: now, ecosystem, list, updates, digest: list ? createHash('sha256').update(JSON.stringify(list)).digest('hex') : null };
+  }
+  return pkgCache;
 }
 
 // --- Windows ---
@@ -151,6 +255,8 @@ try {
   $sec.rdp_failed = @($fails | Where-Object { $_.Properties[10].Value -eq 10 }).Count
   $sec.failed_ips = @($fails | ForEach-Object { [string]$_.Properties[19].Value } | Where-Object { $_ -and $_ -ne '-' } | Select-Object -Unique -First 10)
 } catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $sec.auth_failed = 0; $sec.rdp_failed = 0; $sec.failed_ips = @() } }
+# 4624 LogonType 10 — успешный вход по RDP (для детекта аномалий): только имя и IP
+try { $sec.logins = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4624; StartTime = $since } -ErrorAction Stop | Where-Object { $_.Properties[8].Value -eq 10 } | Select-Object -First 20 | ForEach-Object { @{ user = [string]$_.Properties[5].Value; ip = [string]$_.Properties[18].Value; method = 'rdp' } }) } catch { }
 $r.security = $sec
 $r | ConvertTo-Json -Depth 4 -Compress
 `;
@@ -161,7 +267,7 @@ async function windowsExtras(windowSeconds) {
     const data = JSON.parse(out.trim());
     // ConvertTo-Json превращает массив из одного элемента в объект — нормализуем
     for (const k of ['disks', 'services']) if (data[k] && !Array.isArray(data[k])) data[k] = [data[k]];
-    for (const k of ['listen_ports', 'admins', 'failed_ips']) if (data.security && data.security[k] !== undefined && !Array.isArray(data.security[k])) data.security[k] = [data.security[k]];
+    for (const k of ['listen_ports', 'admins', 'failed_ips', 'logins']) if (data.security && data.security[k] !== undefined && !Array.isArray(data.security[k])) data.security[k] = [data.security[k]];
     return data;
   } catch { return {}; }
 }
@@ -210,7 +316,16 @@ async function collect(windowSeconds = 60) {
   const extras = process.platform === 'linux' ? await linuxExtras() : process.platform === 'win32' ? await windowsExtras(windowSeconds) : {};
   // AGENT_SECURITY=0 отключает security-телеметрию (например, если журнал читать нельзя по политике)
   if (process.platform === 'linux' && process.env.AGENT_SECURITY !== '0') extras.security = await linuxSecurity(windowSeconds);
+  if (extras.security && process.env.AGENT_LOGINS !== '0') Object.assign(extras.security, await linuxLogins(windowSeconds));
   if (process.env.AGENT_SECURITY === '0') delete extras.security;
+  // AGENT_HIDS=0 отключает контроль целостности и инвентарь пакетов
+  if (process.platform === 'linux' && process.env.AGENT_HIDS !== '0') {
+    extras.fim = linuxFim();
+    const pk = await linuxPackages();
+    if (pk.updates !== null) extras.security_updates = pk.updates;
+    // Полный список — только если изменился или прошло 6 ч с последней успешной отправки
+    if (pk.list && (pk.digest !== pkgSent.digest || Date.now() - pkgSent.at > 21600000)) extras.packages = { ecosystem: pk.ecosystem, digest: pk.digest, list: pk.list };
+  }
   // disk = самый заполненный том: алерт должен сработать, даже если забит не системный диск
   if (process.env.AGENT_GATE !== '0') { const g = gateInfo(extras); if (g) extras.gate = g; }
   const disk = extras.disks?.length ? Math.max(...extras.disks.map(d => d.used)) : diskSample().used;
@@ -225,6 +340,28 @@ function pushKey() {
   return key;
 }
 
+// mTLS (необязательно): AGENT_TLS_CERT/AGENT_TLS_KEY — сертификат хоста от CA хаба (CN = MONITOR_ID),
+// AGENT_TLS_CA — CA сервера, если сертификат хаба не публичный. fetch не умеет клиентские
+// сертификаты, поэтому в этом режиме используем https.request.
+function tlsOptions() {
+  const { AGENT_TLS_CERT: cert, AGENT_TLS_KEY: key, AGENT_TLS_CA: ca } = process.env;
+  if (!cert && !key) return null;
+  if (!cert || !key) { console.error('Для mTLS задайте и AGENT_TLS_CERT, и AGENT_TLS_KEY.'); process.exit(1); }
+  return { cert: readFileSync(cert), key: readFileSync(key), ...(ca ? { ca: readFileSync(ca) } : {}), minVersion: 'TLSv1.3' };
+}
+function postMtls(target, body, headers, tls) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(target, { method: 'POST', headers: { ...headers, 'Content-Length': Buffer.byteLength(body) }, timeout: 10000, ...tls }, res => {
+      const chunks = []; let size = 0;
+      res.on('data', c => { size += c.length; if (size <= 65536) chunks.push(c); });
+      res.on('end', () => { const text = Buffer.concat(chunks).toString('utf8'); resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, json: async () => JSON.parse(text), text: async () => text }); });
+    });
+    req.on('timeout', () => req.destroy(Error('timeout')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
 async function startPush() {
   const base = new URL(process.env.STACKWATCH_URL);
   const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(base.hostname);
@@ -233,22 +370,27 @@ async function startPush() {
   const id = String(process.env.MONITOR_ID ?? '');
   if (!/^[a-f\d-]{36}$/.test(id)) { console.error('MONITOR_ID: UUID проверки из панели.'); process.exit(1); }
   const key = pushKey();
+  const tls = tlsOptions();
+  if (tls && base.protocol !== 'https:') { console.error('mTLS требует https:// в STACKWATCH_URL (порт MTLS_PORT хаба).'); process.exit(1); }
   let interval = Math.max(10, Math.min(3600, Number(process.env.PUSH_INTERVAL) || 30));
   const target = new URL(`/api/ingest/${id}`, base.origin);
   let lastTs = 0, timer, stopping = false, failures = 0;
 
   async function tick() {
     try {
-      const body = JSON.stringify(await collect(interval));
+      const data = await collect(interval);
+      const body = JSON.stringify(data);
       // Строго растущий timestamp: сервер отбрасывает повторы и пакеты «из прошлого»
       const ts = String(Math.max(Date.now(), lastTs + 1)); lastTs = Number(ts);
       const hash = createHash('sha256').update(body).digest('hex');
       const signature = createHmac('sha256', key).update(`v1:${id}:${ts}:${hash}`).digest('hex');
-      const res = await fetch(target, { method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(10000), headers: { 'Content-Type': 'application/json', 'User-Agent': `StackWatch-Agent/${VERSION}`, 'X-StackWatch-Timestamp': ts, 'X-StackWatch-Signature': signature } });
+      const headers = { 'Content-Type': 'application/json', 'User-Agent': `StackWatch-Agent/${VERSION}`, 'X-StackWatch-Timestamp': ts, 'X-StackWatch-Signature': signature };
+      const res = tls ? await postMtls(target, body, headers, tls) : await fetch(target, { method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(10000), headers });
       if (res.ok) {
         const reply = await res.json().catch(() => ({}));
         // Интервал задаёт сервер (в пределах), чтобы менять его из панели без захода на хост
         if (Number.isInteger(reply.interval_seconds)) interval = Math.max(10, Math.min(3600, reply.interval_seconds));
+        if (data.packages) pkgSent = { digest: data.packages.digest, at: Date.now() };
         if (failures) console.log('Связь с сервером восстановлена.');
         failures = 0;
       } else {
@@ -260,7 +402,7 @@ async function startPush() {
     const delay = failures ? Math.min(300, interval * 2 ** Math.min(failures - 1, 4)) : interval;
     if (!stopping) timer = setTimeout(tick, delay * 1000);
   }
-  console.log(`StackWatch agent ${VERSION} (push) → ${target.origin}, каждые ${interval} с`);
+  console.log(`StackWatch agent ${VERSION} (push${tls ? ', mTLS' : ''}) → ${target.origin}, каждые ${interval} с`);
   cpuSample(); // первый замер — базовая точка для дельты CPU
   timer = setTimeout(tick, 2000);
   for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { stopping = true; clearTimeout(timer); process.exit(0); });
@@ -291,7 +433,15 @@ function startPull() {
   for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { clearInterval(timer); server.close(() => process.exit(0)); });
 }
 
-if (process.argv.includes('--collect-once')) {
+if (process.argv.includes('--fim-manifest')) {
+  // Режим помощника (таймер stackwatch-fim): только скан и запись манифеста, без сети.
+  // Запись атомарная (tmp + rename), права 0644: внутри только пути и хеши, без содержимого.
+  const out = process.argv[process.argv.indexOf('--fim-manifest') + 1] ?? FIM_MANIFEST;
+  const tmp = `${out}.tmp`;
+  writeFileSync(tmp, JSON.stringify({ version: VERSION, at: Date.now(), ...fimScan() }), { mode: 0o644 });
+  renameSync(tmp, out);
+  process.exit(0);
+} else if (process.argv.includes('--collect-once')) {
   // Диагностика на хосте: что именно агент отправит (ключ не нужен)
   cpuSample(); setTimeout(async () => { console.log(JSON.stringify(await collect(), null, 2)); process.exit(0); }, 1000);
 } else if (process.env.STACKWATCH_URL) startPush();

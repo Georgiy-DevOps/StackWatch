@@ -1,5 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, readdirSync, readFileSync, copyFileSync, chmodSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, copyFileSync, chmodSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import { decrypt, parseIdentity } from '../lib/age.mjs';
+import { untar } from '../lib/tar.mjs';
+import { BACKUP_FILES } from '../lib/backups.mjs';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
 
@@ -18,6 +22,25 @@ export function restoreBackup(source, destination) {
   for (const name of ['pulsewatch.sqlite','secrets.key','health.key','runtime-settings.json']) if (existsSync(path.join(input,name))) { copyFileSync(path.join(input,name), path.join(output,name)); chmodSync(path.join(output,name), 0o600); }
   return output;
 }
+// Зашифрованная копия (.tar.age): расшифровка ключом age во временный каталог 0700, затем
+// те же проверки, что и для открытой копии. Временные файлы удаляются в любом случае.
+export function restoreEncrypted(file, identityFile, destination) {
+  const identity = parseIdentity(readFileSync(identityFile, 'utf8'));
+  const files = untar(decrypt(readFileSync(file), identity), BACKUP_FILES);
+  const temp = mkdtempSync(path.join(os.tmpdir(), 'stackwatch-restore-'));
+  try {
+    for (const [name, data] of files) writeFileSync(path.join(temp, name), data, { mode: 0o600 });
+    return restoreBackup(temp, destination);
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  try { if (process.argv.length !== 4) throw Error('Использование: node deploy/restore.mjs <каталог-копии> <новый-пустой-каталог-данных>'); restoreBackup(process.argv[2], process.argv[3]); console.log('Копия проверена и восстановлена. Укажите новый каталог в DATA_DIR.'); } catch (e) { console.error(e.message); process.exitCode = 1; }
+  try {
+    const args = process.argv.slice(2), i = args.indexOf('--identity');
+    const identity = i >= 0 ? args.splice(i, 2)[1] : null;
+    if (args.length !== 2) throw Error('Использование: node deploy/restore.mjs [--identity ключ-age.txt] <копия: каталог или .tar.age> <новый-пустой-каталог-данных>');
+    if (args[0].endsWith('.age')) { if (!identity) throw Error('Для .tar.age укажите --identity с ключом age.'); restoreEncrypted(args[0], identity, args[1]); }
+    else restoreBackup(args[0], args[1]);
+    console.log('Копия проверена и восстановлена. Укажите новый каталог в DATA_DIR.');
+  } catch (e) { console.error(e.message); process.exitCode = 1; }
 }
