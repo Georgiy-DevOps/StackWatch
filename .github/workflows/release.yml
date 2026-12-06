@@ -1,0 +1,115 @@
+# Подписанный релиз StackWatch по тегу vX.Y.Z (docs/releases.md).
+#
+# Безопасность:
+#  - actions закреплены по SHA, кэша нет (отравление кэша из PR не попадёт в релиз);
+#  - тесты и проверки идут в job `check` без секретов и с правом только на чтение;
+#  - ключ подписи живёт только в окружении `release` (required reviewer = ручное подтверждение,
+#    деплой только с тегов v*). Job `sign` пересобирает файлы из того же коммита, а не берёт их из `check`;
+#  - тег проверяется регуляркой до использования, ${{ }} в shell не подставляется (только через env);
+#  - тег должен указывать на коммит из main и быть новее прошлого релиза (запрет отката на уровне CI);
+#  - после подписи всё проверяется публичным ключом из репозитория — тем же, что закреплён на хостах.
+#    Разошлись секрет и ключ в репозитории — релиз не публикуется;
+#  - provenance (SLSA) через GitHub attestations: `gh attestation verify agent.mjs -R <repo>`.
+name: release
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - name: Версия из тега
+        id: ver
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]] || { echo "::error::неверный тег: нужен vX.Y.Z"; exit 1; }
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+      - name: Тег на коммите из main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::тег должен стоять на коммите из main"; exit 1; }
+      - name: Новее прошлого релиза, агент с повышенной VERSION
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prev=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if [[ "$prev" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # sort -V: тег должен быть строго новее последнего опубликованного релиза
+            [[ "$prev" != "$TAG" && "$(printf '%s\n%s\n' "$prev" "$TAG" | sort -V | tail -1)" == "$TAG" ]] || { echo "::error::$TAG не новее $prev"; exit 1; }
+            gh release download "$prev" --repo "$GITHUB_REPOSITORY" --pattern agent.mjs --dir "$RUNNER_TEMP/prev"
+            node deploy/release/release.mjs check-agent "$RUNNER_TEMP/prev/agent.mjs"
+          else
+            node deploy/release/release.mjs check-agent none
+          fi
+      - name: Публичный ключ закоммичен
+        run: test -s deploy/release/stackwatch-release.pub || { echo "::error::нет deploy/release/stackwatch-release.pub (docs/releases.md, шаг 1)"; exit 1; }
+      - name: Синтаксис и тесты
+        run: |
+          for f in *.mjs lib/*.mjs deploy/*.mjs deploy/release/*.mjs public/*.js; do node --check "$f"; done
+          node --test test/*.test.mjs
+
+  sign:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write      # создать GitHub Release
+      id-token: write      # OIDC для attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - name: Манифест
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: node deploy/release/release.mjs manifest "$VERSION" "$GITHUB_SHA" dist
+      - name: Подпись
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          [ -n "$RELEASE_SIGNING_KEY" ] || { echo "::error::нет секрета RELEASE_SIGNING_KEY в окружении release"; exit 1; }
+          umask 077
+          KEY="$RUNNER_TEMP/release.key"
+          trap 'shred -u "$KEY" 2>/dev/null || rm -f "$KEY"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY"
+          node deploy/release/release.mjs sign "$KEY" dist
+      - name: Проверка ключом из репозитория
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: node deploy/release/release.mjs verify dist "$VERSION" "$GITHUB_SHA"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/agent.mjs
+            dist/release.json
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "StackWatch $TAG" \
+            --notes "Подписанный релиз. Хаб и агенты обновятся сами в ночное окно (docs/auto-update.md). Ручная проверка: docs/releases.md" \
+            dist/agent.mjs dist/agent.mjs.minisig dist/release.json dist/release.json.minisig
