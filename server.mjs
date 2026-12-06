@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Store } from './lib/store.mjs';
 import { Engine } from './lib/engine.mjs';
 import { InputError, validateMonitor } from './lib/probe.mjs';
+import { CveScanner, fimBaseline } from './lib/hids.mjs';
 import { NotificationSettings } from './lib/notifications.mjs';
 import { Backups } from './lib/backups.mjs';
 import { inMaintenance } from './lib/maintenance.mjs';
@@ -120,6 +121,11 @@ export async function createApp(options = {}) {
   ]);
   // /next не использует inline-стили и innerHTML: строгая CSP + Trusted Types как защита от XSS через данные агентов.
   const strictCsp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+  // Сверка пакетов с CVE: по умолчанию выключена — хаб не ходит наружу без явного CVE_SOURCE=osv
+  const cve = new CveScanner(store, { source: options.cveSource ?? process.env.CVE_SOURCE ?? 'off', fetchImpl: options.cveFetch, intervalHours: Math.max(1, Math.min(168, Number(process.env.CVE_SCAN_HOURS) || 12)) });
+  if (options.startEngine !== false) cve.start();
+  // Последний полный список отпечатков файлов по хосту — для «Принять как норму» (в истории хранится только diff)
+  const latestFim = new Map();
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -145,9 +151,16 @@ export async function createApp(options = {}) {
         let data; try { data = JSON.parse(raw.toString('utf8')); } catch { throw new InputError('Некорректный JSON.'); }
         const metrics = sanitizeMetrics(data);
         store.markPush(m.id, ts);
+        if (metrics.packages) { cve.inventory(m.id, metrics.packages); delete metrics.packages; }
+        if (metrics.fim) latestFim.set(m.id, fimBaseline(metrics.fim));
+        // Эталон файлов (FIM) — с первого пакета, где он есть; в т.ч. для хостов, у которых эталон портов уже был
+        if (metrics.fim && m.security_baseline && !m.security_baseline.files) {
+          m.security_baseline = { ...m.security_baseline, files: fimBaseline(metrics.fim) };
+          store.setSecurityBaseline(m.id, m.security_baseline);
+        }
         // Первый security-пакет становится эталоном («нормой»): дальше тревожат только отличия от него
         if (!m.security_baseline && metrics.security?.listen_ports && metrics.security?.admins) {
-          m.security_baseline = { ports: metrics.security.listen_ports, admins: metrics.security.admins, at: Date.now() };
+          m.security_baseline = { ports: metrics.security.listen_ports, admins: metrics.security.admins, ...(metrics.fim ? { files: fimBaseline(metrics.fim) } : {}), at: Date.now() };
           store.setSecurityBaseline(m.id, m.security_baseline);
         }
         if (m.enabled) store.record(m, resultFromMetrics(m, metrics), Date.now(), engine.channels(m));
@@ -245,9 +258,12 @@ export async function createApp(options = {}) {
         // «Принять как норму»: эталон берётся из последнего пакета на сервере, а не из тела запроса
         const accept = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/security-baseline$/);
         if (accept && method === 'POST') {
-          const sec = JSON.parse(store.state(accept[1])?.result ?? 'null')?.metrics?.security;
+          const last = JSON.parse(store.state(accept[1])?.result ?? 'null')?.metrics;
+          const sec = last?.security;
           if (!sec?.listen_ports || !sec?.admins) throw new InputError('Агент ещё не прислал данные безопасности.', 409);
-          store.setSecurityBaseline(accept[1], { ports: sec.listen_ports, admins: sec.admins, at: Date.now() });
+          // Файлы — из последнего пакета агента (после перезапуска хаба — со следующего пакета)
+          const files = latestFim.get(accept[1]);
+          store.setSecurityBaseline(accept[1], { ports: sec.listen_ports, admins: sec.admins, ...(files ? { files } : {}), at: Date.now() });
           return json(res, 200, { ok: true });
         }
         const rotate = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/push-key$/);
@@ -259,7 +275,7 @@ export async function createApp(options = {}) {
           const m = store.get(id);
           if (!m) throw new InputError('Сервер не найден.', 404);
           if (method === 'GET' && action === 'history') return json(res, 200, store.history(id));
-          if (method === 'GET' && action === 'detail') return json(res, 200, { now: Date.now(), monitor: store.snapshot().monitors.find(m => m.id === id), checks: store.history(id), series: store.series(id, url.searchParams.get('range') ?? '24h'), retention_days: retentionDays });
+          if (method === 'GET' && action === 'detail') return json(res, 200, { now: Date.now(), monitor: store.snapshot().monitors.find(m => m.id === id), checks: store.history(id), series: store.series(id, url.searchParams.get('range') ?? '24h'), retention_days: retentionDays, cve: m.kind === 'push' ? cve.report(id) : null });
           if (method === 'POST' && action === 'check') return json(res, 202, { queued: engine.request(id) });
           if (method === 'PUT' && !action) { store.update(id, validateMonitor(limitFields(who.role, await body(req)), m)); engine.tick(); return json(res, 200, { ok: true }); }
           if (method === 'DELETE' && !action) { store.remove(id); return json(res, 200, { ok: true }); }
