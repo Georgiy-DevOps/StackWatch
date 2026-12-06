@@ -18,6 +18,7 @@ import { HubMetrics, startHeartbeat } from './lib/hubmetrics.mjs';
 import { LoginAnomalies, loadAsnDb, parseQuiet } from './lib/anomaly.mjs';
 import { GameTelemetry, GAME_MAX_BYTES } from './lib/gamesdk.mjs';
 import { PerfSnapshots } from './lib/perfsnapshot.mjs';
+import { HostLogs } from './lib/logs.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 import { AuditLog } from './lib/audit.mjs';
 import { Runbooks } from './lib/runbooks.mjs';
@@ -99,6 +100,8 @@ export async function createApp(options = {}) {
   engine.onResult = (m, result) => { try { snapshots.onResult(m, result); } catch (e) { console.error('Snapshot:', e.message); } };
   // Глобальные окна обслуживания (lib/maintenance.mjs) живут в настройках и применяются ко всем проверкам
   setGlobalWindows(store.setting('maintenance_windows', []));
+  // Журнал хостов с поиском (lib/logs.mjs)
+  const hostLogs = new HostLogs(store);
   const startedAt = Date.now();
   // Исправность хаба: общая для /healthz и heartbeat
   const health = (now = Date.now()) => {
@@ -218,6 +221,8 @@ export async function createApp(options = {}) {
         const metrics = sanitizeMetrics(data);
         // Привязка сертификата к проверке (CN = id) и режим required — после HMAC, до записи
         mtls.check(req.socket, m.id);
+        // Строки журнала — в отдельную таблицу с поиском, а не в историю проверок
+        if (metrics.logs) { hostLogs.add(m.id, metrics.logs); delete metrics.logs; }
         store.markPush(m.id, ts);
         if (metrics.packages) { cve.inventory(m.id, metrics.packages); delete metrics.packages; }
         if (metrics.fim) latestFim.set(m.id, fimBaseline(metrics.fim));
@@ -410,6 +415,9 @@ export async function createApp(options = {}) {
           return json(res, 200, { windows });
         }
         if (url.pathname === '/api/check' && method === 'POST') { let count = 0; for (const m of store.all()) if (engine.request(m.id)) count++; return json(res, 202, { queued: count }); }
+        // Поиск по журналу хоста: q — слова (без синтаксиса FTS), priority — максимум (0 emerg … 7 debug)
+        const logsRoute = url.pathname.match(/^\/api\/monitors\/([a-f\d-]{36})\/logs$/);
+        if (logsRoute && method === 'GET') return json(res, 200, hostLogs.search(logsRoute[1], { q: url.searchParams.get('q') ?? '', priority: url.searchParams.has('priority') ? Number(url.searchParams.get('priority')) : 7, limit: Number(url.searchParams.get('limit')) || 100, before: url.searchParams.has('before') ? Number(url.searchParams.get('before')) : null }));
         const match = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)(?:\/(history|check|detail))?$/);
         if (match) {
           const [, id, action] = match;
@@ -419,7 +427,7 @@ export async function createApp(options = {}) {
           if (method === 'GET' && action === 'detail') return json(res, 200, { now: Date.now(), monitor: store.snapshot().monitors.find(m => m.id === id), checks: store.history(id), series: store.series(id, url.searchParams.get('range') ?? '24h'), retention_days: retentionDays, cve: m.kind === 'push' ? cve.report(id) : null });
           if (method === 'POST' && action === 'check') return json(res, 202, { queued: engine.request(id) });
           if (method === 'PUT' && !action) { store.update(id, validateMonitor(limitFields(who.role, await body(req)), m)); engine.tick(); return json(res, 200, { ok: true }); }
-          if (method === 'DELETE' && !action) { store.remove(id); return json(res, 200, { ok: true }); }
+          if (method === 'DELETE' && !action) { hostLogs.removeMonitor(id); store.remove(id); return json(res, 200, { ok: true }); }
         }
         // Пауза оповещений по серверу (то же, что кнопка «Пауза» в Telegram); minutes=0 — снять
         const mute = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/mute$/);
@@ -457,7 +465,8 @@ export async function createApp(options = {}) {
   // Якорь при старте и раз в час: голова цепочки уходит в журнал процесса
   audit.anchor(); const anchorTimer = setInterval(() => audit.anchor(), 3600000); anchorTimer.unref();
   const gamePrune = setInterval(() => { try { game.prune(retentionDays); } catch { /* следующая попытка через час */ } }, 3600000); gamePrune.unref();
-  return { origin, store, engine, server, notifications, backups, bot, hubMetrics, audit, game, runbooks, async close() { await bot.stop(); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); await mtls.close(); heartbeat?.stop(); clearInterval(anchorTimer); clearInterval(gamePrune); store.close(); }, mtls };
+  const logsPrune = setInterval(() => { try { hostLogs.prune(retentionDays); } catch { /* повтор через час */ } }, 3600000); logsPrune.unref();
+  return { origin, store, engine, server, notifications, backups, bot, hubMetrics, audit, game, runbooks, hostLogs, async close() { await bot.stop(); await engine.stop(); if (backups.active) await backups.active.catch(() => {}); await new Promise(resolve => { server.close(resolve); server.closeIdleConnections(); }); await mtls.close(); heartbeat?.stop(); clearInterval(anchorTimer); clearInterval(gamePrune); clearInterval(logsPrune); store.close(); }, mtls };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
