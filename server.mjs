@@ -2,6 +2,7 @@ import http from 'node:http';
 import { createHash, timingSafeEqual, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, chmodSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { isIPv6 } from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Store } from './lib/store.mjs';
 import { Engine } from './lib/engine.mjs';
@@ -42,6 +43,20 @@ async function rawBody(req, limit) {
   const chunks = []; let length = 0;
   for await (const chunk of req) { length += chunk.length; if (length > limit) throw new InputError('Слишком большой запрос.', 413); chunks.push(chunk); }
   return Buffer.concat(chunks);
+}
+
+// Ключ для лимита попыток входа: IPv6-адрес сводим к префиксу /64, IPv4 (и v4-mapped) — как есть
+export function loginLimitKey(ip) {
+  const s = String(ip ?? '').toLowerCase();
+  const v4 = /^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (v4) return v4[1];
+  if (isIPv6(s)) {
+    const [head, tail = ''] = s.split('::');
+    const left = head ? head.split(':') : [], right = tail ? tail.split(':') : [];
+    const full = s.includes('::') ? [...left, ...Array(8 - left.length - right.length).fill('0'), ...right] : left;
+    return `${full.slice(0, 4).map(h => h.replace(/^0+(?=.)/, '')).join(':')}::/64`;
+  }
+  return s;
 }
 
 export async function createApp(options = {}) {
@@ -146,6 +161,8 @@ export async function createApp(options = {}) {
     const bearer = bearerToken(req);
     if (bearer) { const t = accessTokens.verify(bearer); return t ? { role: t.role, sid: null, token_id: t.id, via: 'token', label: t.name } : null; }
     const s = sessions.get(sessionCookie(req));
+    // Сессия, открытая по персональному токену, живёт не дольше самого токена (срок, отзыв)
+    if (s?.token_id && !accessTokens.active(s.token_id)) { sessions.revoke(s.sid); return null; }
     return s ? { role: s.role, sid: s.sid, token_id: s.token_id, via: 'session', label: s.label } : null;
   };
   const assets = new Map([
@@ -296,15 +313,20 @@ export async function createApp(options = {}) {
         for (const [key, v] of failures) if (now - v.since > 60000) failures.delete(key);
         // Вместо глобальной блокировки при переполнении вытесняем самые старые записи.
         while (failures.size >= 1000) failures.delete(failures.keys().next().value);
-        const attempt = failures.get(ip) ?? { since: now, count: 0 };
+        // Ключ лимита: IPv4 целиком, IPv6 — по /64 (у атакующего обычно целая подсеть /64)
+        const limitKey = loginLimitKey(ip);
+        const attempt = failures.get(limitKey) ?? { since: now, count: 0 };
         if (attempt.count >= 5) throw new InputError('Слишком много попыток. Повторите через минуту.', 429);
+        // Попытку резервируем ДО чтения тела: иначе параллельные запросы с медленным телом
+        // все проходят проверку счётчика до первого инкремента (гонка, перебор без лимита)
+        attempt.count++; failures.set(limitKey, attempt);
         const b = await body(req);
         // Вход либо аварийным ACCESS_KEY (admin), либо персональным токеном sw_… с его ролью
         const key = typeof b?.key === 'string' ? b.key : '';
         const viaToken = TOKEN_RE.test(key) ? accessTokens.verify(key, now) : null;
         const isMaster = !viaToken && Boolean(accessKey) && equal(key, accessKey);
-        if (!viaToken && !isMaster) { attempt.count++; failures.set(ip, attempt); throw new InputError('Неверный ключ доступа.', 401); }
-        failures.delete(ip);
+        if (!viaToken && !isMaster) throw new InputError('Неверный ключ доступа.', 401);
+        failures.delete(limitKey);
         const token = sessions.create({ role: viaToken ? viaToken.role : 'admin', token_id: viaToken?.id ?? null, label: viaToken ? viaToken.name : 'ACCESS_KEY', ip }, now);
         res.swAuditActor = { role: viaToken ? viaToken.role : 'admin', via: 'login', token_id: viaToken?.id ?? null, label: viaToken ? viaToken.name : 'ACCESS_KEY' };
         res.setHeader('Set-Cookie', `pw_session=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${sessionTtl / 1000}${origin.startsWith('https:') ? '; Secure' : ''}`);
@@ -427,7 +449,11 @@ export async function createApp(options = {}) {
           if (method === 'GET' && action === 'detail') return json(res, 200, { now: Date.now(), monitor: store.snapshot().monitors.find(m => m.id === id), checks: store.history(id), series: store.series(id, url.searchParams.get('range') ?? '24h'), retention_days: retentionDays, cve: m.kind === 'push' ? cve.report(id) : null });
           if (method === 'POST' && action === 'check') return json(res, 202, { queued: engine.request(id) });
           if (method === 'PUT' && !action) { store.update(id, validateMonitor(limitFields(who.role, await body(req)), m)); engine.tick(); return json(res, 200, { ok: true }); }
-          if (method === 'DELETE' && !action) { hostLogs.removeMonitor(id); store.remove(id); return json(res, 200, { ok: true }); }
+          if (method === 'DELETE' && !action) {
+            // Вместе с хостом удаляем его ключи SDK и пин сертификата: не оставляем «висящих» секретов
+            hostLogs.removeMonitor(id); if (game.keys()[id]) game.forget(id); if (mtls.pins()[id]) mtls.pin(id, null);
+            store.remove(id); return json(res, 200, { ok: true });
+          }
         }
         // Пауза оповещений по серверу (то же, что кнопка «Пауза» в Telegram); minutes=0 — снять
         const mute = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/mute$/);

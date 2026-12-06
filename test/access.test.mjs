@@ -102,10 +102,10 @@ test('access: просроченный токен не входит', async t =>
   assert.equal((await login(r.token)).status, 401);
 });
 
-test('интеграция ролей с новыми маршрутами: viewer читает журнал/снимки/телеметрию, но не аномалии, ключи SDK и аудит', async () => {
+test('интеграция ролей с новыми маршрутами: viewer читает снимки/телеметрию, но не журнал, аномалии, ключи SDK и аудит', async () => {
   const { requiredRole } = await import('../lib/access.mjs');
   const id = '11111111-2222-3333-4444-555555555555';
-  assert.equal(requiredRole('GET', `/api/monitors/${id}/logs`), 'viewer');
+  assert.equal(requiredRole('GET', `/api/monitors/${id}/logs`), 'operator');
   assert.equal(requiredRole('GET', `/api/monitors/${id}/snapshots`), 'viewer');
   assert.equal(requiredRole('GET', `/api/game/${id}/telemetry`), 'viewer');
   assert.equal(requiredRole('GET', '/api/security/anomalies'), 'operator');
