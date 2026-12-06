@@ -151,6 +151,11 @@ h1, h2 { margin: 0; font: 600 12px var(--mono); text-transform: uppercase; lette
 .kv, .game-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 12px; }
 .kv li { display: flex; justify-content: space-between; gap: 10px; }
 .kv li span { color: var(--muted); } .kv li b { font: 500 12px var(--mono); }
+/* HIDS: целостность и CVE в окне хоста */
+.detail-hids { margin-top: 14px; }
+.detail-hids h3 { margin: 0 0 8px; font: 600 11px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.detail-hids .kv li.crit b { color: var(--crit); } .detail-hids .kv li.warn b { color: var(--warn); } .detail-hids .kv li.ok b { color: var(--ok); }
+.detail-hids a { color: var(--text); }
 .kv li.warn b { color: var(--warn); } .kv li.crit b { color: var(--crit); } .kv li.ok b { color: var(--ok); }
 .muted { color: var(--muted); font-size: 12px; }
 .game-list li { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: center; padding: 6px 8px; border-left: 2px solid var(--ok); }

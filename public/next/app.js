@@ -224,6 +224,37 @@ function feed() {
 }
 
 // Будущие панели (план P1/P2). В реальном режиме — честная заглушка, без выдуманных цифр.
+// FIM: сколько файлов изменилось относительно эталона (данные с сервера, только числа и пути как текст)
+function fimChanges(m) {
+  const f = m.result?.metrics?.fim; if (!f) return 0;
+  return ['changed', 'added', 'removed'].reduce((a, k) => a + (Array.isArray(f[k]) ? f[k].length : 0), 0);
+}
+// Окно хоста: целостность файлов и CVE пакетов. Ссылки на OSV строятся только из id по шаблону.
+function renderHids(detail, mm) {
+  const f = mm.result?.metrics?.fim, c = detail.cve, upd = mm.result?.metrics?.security_updates;
+  const box = $('#detail-hids'); box.hidden = !f && !(c && (c.packages || c.enabled)) && upd === undefined;
+  if (box.hidden) return;
+  const li = (k, v, cls = '') => h('li', { class: cls }, h('span', {}, k), h('b', {}, v));
+  const rows = [];
+  if (f) {
+    rows.push(li('Файлов под контролем', `${Number(f.files) || 0}${f.source === 'helper' ? ' · помощник' : ''}`));
+    for (const [k, label] of [['changed', 'Изменён'], ['added', 'Новый'], ['removed', 'Удалён']]) for (const p of (Array.isArray(f[k]) ? f[k] : []).slice(0, 10)) rows.push(li(label, clip(p, 80), 'crit'));
+    if (Array.isArray(f.gaps) && f.gaps.length) rows.push(li('Нет доступа', `${f.gaps.slice(0, 3).map(g => clip(g, 40)).join(', ')}${f.gaps.length > 3 ? '…' : ''} · установите stackwatch-fim`, 'warn'));
+  }
+  if (Number.isInteger(upd)) rows.push(li('Security-обновлений ждут', String(upd), upd ? 'warn' : 'ok'));
+  if (c) {
+    if (!c.enabled) rows.push(li('CVE', c.packages ? `${c.packages} пакетов получено · сверка выключена (CVE_SOURCE=osv)` : 'сверка выключена (CVE_SOURCE=osv)'));
+    else if (!c.scanned_at) rows.push(li('CVE', c.packages ? `${c.packages} пакетов · сверка в очереди` : 'ждём список пакетов от агента 2.3+'));
+    else {
+      rows.push(li('CVE', `${Number(c.total) || 0} в ${(c.vulnerable ?? []).length} пакетах · ${clip(c.ecosystem, 24)} · ${ago(Date.now() - c.scanned_at)} назад${c.error ? ` · ошибка: ${clip(c.error, 60)}` : ''}`, c.total ? 'warn' : 'ok'));
+      for (const v of (c.vulnerable ?? []).slice(0, 8)) {
+        const ids = (Array.isArray(v.ids) ? v.ids : []).filter(id => /^[A-Z][A-Z\d]{1,15}-[\w.:-]{1,64}$/.test(id)).slice(0, 3);
+        rows.push(h('li', {}, h('span', {}, `${clip(v.name, 40)} ${clip(v.version, 30)}`), h('b', {}, ...ids.flatMap((id, i) => [i ? ', ' : '', h('a', { href: `https://osv.dev/vulnerability/${encodeURIComponent(id)}`, target: '_blank', rel: 'noopener noreferrer' }, id)]), Number(v.count) > ids.length ? ` +${Number(v.count) - ids.length}` : '')));
+      }
+    }
+  }
+  $('#detail-hids-list').replaceChildren(...rows);
+}
 // Панель безопасности: сводка по security-телеметрии push-агентов (HIDS-lite).
 function security() {
   const hosts = state.monitors.filter(m => m.result?.metrics?.security);
@@ -238,12 +269,14 @@ function security() {
   if (hosts.some(m => m.result.metrics.platform === 'win32')) items.push(row('Из них RDP', String(rdp), rdp ? 'warn' : 'ok'));
   // По хостам: новые порты / админы относительно эталона — с кнопкой «Принять как норму»
   for (const m of hosts) {
-    const sec = m.result.metrics.security, np = sec.new_ports ?? [], na = sec.new_admins ?? [];
-    if (!np.length && !na.length) continue;
-    const accept = h('button', { type: 'button', class: 'ack', 'data-accept': m.id, title: 'Сделать текущие порты и администраторов эталоном' }, 'Принять как норму');
-    items.push(h('li', { class: 'crit host-sec' }, h('span', {}, clip(m.name, 30)), h('b', {}, [np.length ? `порты ${np.slice(0, 6).join(', ')}` : '', na.length ? `админы ${na.slice(0, 3).map(a => clip(a, 24)).join(', ')}` : ''].filter(Boolean).join(' · ')), accept));
+    const sec = m.result.metrics.security, np = sec.new_ports ?? [], na = sec.new_admins ?? [], fc = fimChanges(m);
+    if (!np.length && !na.length && !fc) continue;
+    const accept = h('button', { type: 'button', class: 'ack', 'data-accept': m.id, title: 'Сделать текущие порты, администраторов и отпечатки файлов эталоном' }, 'Принять как норму');
+    items.push(h('li', { class: 'crit host-sec' }, h('span', {}, clip(m.name, 30)), h('b', {}, [np.length ? `порты ${np.slice(0, 6).join(', ')}` : '', na.length ? `админы ${na.slice(0, 3).map(a => clip(a, 24)).join(', ')}` : '', fc ? `файлы ${fc}` : ''].filter(Boolean).join(' · ')), accept));
   }
-  if (!hosts.some(m => (m.result.metrics.security.new_ports ?? []).length || (m.result.metrics.security.new_admins ?? []).length)) items.push(row('Новые порты и администраторы', 'нет', 'ok'));
+  if (!hosts.some(m => (m.result.metrics.security.new_ports ?? []).length || (m.result.metrics.security.new_admins ?? []).length || fimChanges(m))) items.push(row('Новые порты, админы, изменения файлов', 'нет', 'ok'));
+  const upd = hosts.filter(m => Number(m.result.metrics.security_updates) > 0);
+  if (upd.length) items.push(row('Security-обновления ждут', upd.slice(0, 4).map(m => `${clip(m.name, 16)}: ${Number(m.result.metrics.security_updates)}`).join(', '), 'warn'));
   const off = (k, bad) => hosts.filter(m => m.result.metrics.security[k] === bad).map(m => clip(m.name, 20));
   const fwOff = off('firewall', 'inactive'), defOff = off('defender', 'off');
   items.push(row('Файрвол', fwOff.length ? `выкл: ${fwOff.join(', ')}` : 'включён везде', fwOff.length ? 'crit' : 'ok'));
@@ -515,6 +548,7 @@ async function openDetail(id, range = detailRange) {
   catch (e) { if (e instanceof AuthError) return showLogin(); return toast(e.message, true); }
   if (seq !== detailSeq) return;
   const mm = detail.monitor ?? m, mt = mm.result?.metrics ?? {};
+  renderHids(detail, mm);
   $('#detail-kind').textContent = `${{ push: 'PUSH-АГЕНТ', agent: 'PULL-АГЕНТ', http: 'HTTP', tcp: 'TCP', game: 'ИГРОВОЙ · A2S' }[mm.kind] ?? 'ПРОВЕРКА'} · ${String(mm.environment ?? '').toUpperCase()}`;
   $('#detail-title').textContent = clip(mm.name, 80);
   $('#detail-sub').textContent = `${LABEL[mm.status] ?? mm.status} · ${clip(mm.result?.detail ?? '', 120)}`;
