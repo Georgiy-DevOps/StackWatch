@@ -17,6 +17,7 @@ import { Mtls, normalizeFingerprint } from './lib/mtls.mjs';
 import { HubMetrics, startHeartbeat } from './lib/hubmetrics.mjs';
 import { LoginAnomalies, loadAsnDb, parseQuiet } from './lib/anomaly.mjs';
 import { GameTelemetry, GAME_MAX_BYTES } from './lib/gamesdk.mjs';
+import { PerfSnapshots } from './lib/perfsnapshot.mjs';
 import { INGEST_MAX_BYTES, newPushKey, resultFromMetrics, sanitizeMetrics, verify } from './lib/ingest.mjs';
 import { AuditLog } from './lib/audit.mjs';
 import { AccessTokens, Sessions, can, limitFields, requiredRole, TOKEN_RE } from './lib/access.mjs';
@@ -92,6 +93,9 @@ export async function createApp(options = {}) {
   const anomalies = new LoginAnomalies(store, { asnDb: loadAsnDb(options.asnDb ?? process.env.ASN_DB), quiet: parseQuiet(options.loginQuietHours ?? process.env.LOGIN_QUIET_HOURS), timezone: options.loginTimezone ?? process.env.LOGIN_TZ ?? 'UTC', learnDays: Number(options.loginLearnDays ?? process.env.LOGIN_LEARN_DAYS ?? 7) });
   // Игровая телеметрия от SDK Unity/Unreal (lib/gamesdk.mjs, docs/game-sdk.md)
   const game = new GameTelemetry(store, { crashAlert: Number(process.env.GAME_CRASH_ALERT ?? 20), waitAlertMs: Number(process.env.GAME_MM_WAIT_ALERT_S ?? 120) * 1000 });
+  const snapshots = new PerfSnapshots(store);
+  // Снимок процессов хоста при просадке тикрейта (lib/perfsnapshot.mjs)
+  engine.onResult = (m, result) => { try { snapshots.onResult(m, result); } catch (e) { console.error('Snapshot:', e.message); } };
   const startedAt = Date.now();
   // Исправность хаба: общая для /healthz и heartbeat
   const health = (now = Date.now()) => {
@@ -402,6 +406,9 @@ export async function createApp(options = {}) {
         // Пауза оповещений по серверу (то же, что кнопка «Пауза» в Telegram); minutes=0 — снять
         const mute = url.pathname.match(/^\/api\/monitors\/([a-f\d-]+)\/mute$/);
         if (mute && method === 'POST') { const b = await body(req); return json(res, 200, { muted_until: store.mute(mute[1], b?.minutes) }); }
+        // Снимки процессов при просадках тикрейта
+        const snaps = url.pathname.match(/^\/api\/monitors\/([a-f\d-]{36})\/snapshots$/);
+        if (snaps && method === 'GET') return json(res, 200, snapshots.list(snaps[1]));
         const ack = url.pathname.match(/^\/api\/incidents\/([a-f\d-]+)\/ack$/);
         if (ack && method === 'POST') { store.acknowledge(ack[1]); return json(res, 200, { ok: true }); }
         throw new InputError('Не найдено.', 404);
