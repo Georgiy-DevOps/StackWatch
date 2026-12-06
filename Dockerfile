@@ -1,6 +1,6 @@
 # Образ закреплён по digest: тег можно перезаписать, digest — нет.
 # Обновление: Dependabot (.github/dependabot.yml) или docker buildx imagetools inspect node:24-alpine
-FROM node:24.22.2-alpine3.24@sha256:a34ab6d7f6f4813f4d0c5469d74685604b962fbdbf5793a7bc7b4998ecb867c8
+FROM node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f
 WORKDIR /app
 COPY --chown=node:node package.json server.mjs agent.mjs watchdog.mjs healthcheck.mjs ./
 COPY --chown=node:node lib ./lib
