@@ -47,7 +47,10 @@ function osOf(m) {
   return /win/i.test(m.name) ? 'windows' : ['agent', 'push'].includes(m.kind) ? 'linux' : 'net';
 }
 
-let state = null, demo = false, filter = 'all', selected = null;
+let state = null, demo = false, filter = 'all', selected = null, role = 'admin';
+const RANK = { viewer: 1, operator: 2, admin: 3 };
+// Интерфейс прячет то, что роль всё равно не сможет сделать. Защита — на сервере (403), это только UX.
+const allowed = need => (RANK[role] ?? 0) >= (RANK[need] ?? 3);
 
 // ── Сеть ─────────────────────────────────────────────
 class AuthError extends Error {}
@@ -64,6 +67,7 @@ async function load() {
     const data = await api('/api/snapshot');
     if (!Array.isArray(data.monitors)) throw Error('Неожиданный ответ');
     $('#logout').hidden = !data.settings?.auth_enabled;
+    if (!state || demo) await loadRole();
     alarmOnNew(data.incidents ?? []);
     state = data; demo = false;
     banner(data.monitors.length ? null : 'Хостов пока нет. Нажмите «+ Хост» — для Windows и Linux лучше push-агент.');
@@ -73,6 +77,11 @@ async function load() {
     if (!state) useDemo('Хаб недоступен — показаны демо-данные.');
     $('#engine').textContent = `Нет связи с хабом · ${clip(e.message, 40)}`;
   }
+}
+async function loadRole() {
+  try { const me = await api('/api/me'); role = ['viewer', 'operator', 'admin'].includes(me.role) ? me.role : 'viewer'; } catch { role = 'viewer'; }
+  $$('[data-role]').forEach(el => { el.hidden = !allowed(el.dataset.role); });
+  const b = $('#role-badge'); b.hidden = role === 'admin'; b.textContent = role;
 }
 function useDemo(text) { state = demoData(); demo = true; banner(text); render(); }
 function banner(text) { const b = $('#mode-banner'); b.hidden = !text; b.textContent = text ?? ''; }
@@ -196,13 +205,18 @@ function history(list) {
 // Лента событий в стиле kill feed: самые свежие сверху, открытые можно принять.
 function feed() {
   const now = state.now ?? Date.now();
-  const list = (state.incidents ?? []).slice().sort((a, b) => b.started_at - a.started_at).slice(0, 12);
+  // Корреляция: связанные (parent_id) не засоряют ленту — у корня счётчик «+N связанных»
+  const all = state.incidents ?? [];
+  const kids = new Map();
+  for (const i of all) if (i.parent_id && !i.ended_at) kids.set(i.parent_id, (kids.get(i.parent_id) ?? 0) + 1);
+  const list = all.filter(i => !(i.parent_id && !i.ended_at)).sort((a, b) => b.started_at - a.started_at).slice(0, 12);
   if (!list.length) return [h('li', { class: 'empty' }, 'Тишина. Инцидентов нет.')];
   return list.map(i => {
     const open = !i.ended_at, kind = open ? (i.severity === 'down' ? 'crit' : 'warn') : 'ok';
     return h('li', { class: kind },
       h('time', {}, fmtTime(i.started_at)),
       h('div', {}, h('strong', {}, clip(i.name, 40)), ' ', h('span', { class: 'verb' }, open ? (i.severity === 'down' ? 'упал' : 'деградировал') : 'восстановлен'),
+        kids.get(i.id) ? h('span', { class: 'verb', title: all.filter(c => c.parent_id === i.id && !c.ended_at).map(c => clip(c.name, 40)).join(', ') }, ` · +${kids.get(i.id)} связанных`) : null,
         h('p', {}, clip(i.detail, 90)),
         open ? (i.acknowledged ? h('span', { class: 'acked' }, 'принят') : h('button', { type: 'button', class: 'ack', 'data-ack': i.id }, 'Принять')) : null),
       h('span', { class: 'dur' }, open ? ago(now - i.started_at) : ago(i.ended_at - i.started_at)));
@@ -210,6 +224,37 @@ function feed() {
 }
 
 // Будущие панели (план P1/P2). В реальном режиме — честная заглушка, без выдуманных цифр.
+// FIM: сколько файлов изменилось относительно эталона (данные с сервера, только числа и пути как текст)
+function fimChanges(m) {
+  const f = m.result?.metrics?.fim; if (!f) return 0;
+  return ['changed', 'added', 'removed'].reduce((a, k) => a + (Array.isArray(f[k]) ? f[k].length : 0), 0);
+}
+// Окно хоста: целостность файлов и CVE пакетов. Ссылки на OSV строятся только из id по шаблону.
+function renderHids(detail, mm) {
+  const f = mm.result?.metrics?.fim, c = detail.cve, upd = mm.result?.metrics?.security_updates;
+  const box = $('#detail-hids'); box.hidden = !f && !(c && (c.packages || c.enabled)) && upd === undefined;
+  if (box.hidden) return;
+  const li = (k, v, cls = '') => h('li', { class: cls }, h('span', {}, k), h('b', {}, v));
+  const rows = [];
+  if (f) {
+    rows.push(li('Файлов под контролем', `${Number(f.files) || 0}${f.source === 'helper' ? ' · помощник' : ''}`));
+    for (const [k, label] of [['changed', 'Изменён'], ['added', 'Новый'], ['removed', 'Удалён']]) for (const p of (Array.isArray(f[k]) ? f[k] : []).slice(0, 10)) rows.push(li(label, clip(p, 80), 'crit'));
+    if (Array.isArray(f.gaps) && f.gaps.length) rows.push(li('Нет доступа', `${f.gaps.slice(0, 3).map(g => clip(g, 40)).join(', ')}${f.gaps.length > 3 ? '…' : ''} · установите stackwatch-fim`, 'warn'));
+  }
+  if (Number.isInteger(upd)) rows.push(li('Security-обновлений ждут', String(upd), upd ? 'warn' : 'ok'));
+  if (c) {
+    if (!c.enabled) rows.push(li('CVE', c.packages ? `${c.packages} пакетов получено · сверка выключена (CVE_SOURCE=osv)` : 'сверка выключена (CVE_SOURCE=osv)'));
+    else if (!c.scanned_at) rows.push(li('CVE', c.packages ? `${c.packages} пакетов · сверка в очереди` : 'ждём список пакетов от агента 2.3+'));
+    else {
+      rows.push(li('CVE', `${Number(c.total) || 0} в ${(c.vulnerable ?? []).length} пакетах · ${clip(c.ecosystem, 24)} · ${ago(Date.now() - c.scanned_at)} назад${c.error ? ` · ошибка: ${clip(c.error, 60)}` : ''}`, c.total ? 'warn' : 'ok'));
+      for (const v of (c.vulnerable ?? []).slice(0, 8)) {
+        const ids = (Array.isArray(v.ids) ? v.ids : []).filter(id => /^[A-Z][A-Z\d]{1,15}-[\w.:-]{1,64}$/.test(id)).slice(0, 3);
+        rows.push(h('li', {}, h('span', {}, `${clip(v.name, 40)} ${clip(v.version, 30)}`), h('b', {}, ...ids.flatMap((id, i) => [i ? ', ' : '', h('a', { href: `https://osv.dev/vulnerability/${encodeURIComponent(id)}`, target: '_blank', rel: 'noopener noreferrer' }, id)]), Number(v.count) > ids.length ? ` +${Number(v.count) - ids.length}` : '')));
+      }
+    }
+  }
+  $('#detail-hids-list').replaceChildren(...rows);
+}
 // Панель безопасности: сводка по security-телеметрии push-агентов (HIDS-lite).
 function security() {
   const hosts = state.monitors.filter(m => m.result?.metrics?.security);
@@ -224,12 +269,14 @@ function security() {
   if (hosts.some(m => m.result.metrics.platform === 'win32')) items.push(row('Из них RDP', String(rdp), rdp ? 'warn' : 'ok'));
   // По хостам: новые порты / админы относительно эталона — с кнопкой «Принять как норму»
   for (const m of hosts) {
-    const sec = m.result.metrics.security, np = sec.new_ports ?? [], na = sec.new_admins ?? [];
-    if (!np.length && !na.length) continue;
-    const accept = h('button', { type: 'button', class: 'ack', 'data-accept': m.id, title: 'Сделать текущие порты и администраторов эталоном' }, 'Принять как норму');
-    items.push(h('li', { class: 'crit host-sec' }, h('span', {}, clip(m.name, 30)), h('b', {}, [np.length ? `порты ${np.slice(0, 6).join(', ')}` : '', na.length ? `админы ${na.slice(0, 3).map(a => clip(a, 24)).join(', ')}` : ''].filter(Boolean).join(' · ')), accept));
+    const sec = m.result.metrics.security, np = sec.new_ports ?? [], na = sec.new_admins ?? [], fc = fimChanges(m);
+    if (!np.length && !na.length && !fc) continue;
+    const accept = h('button', { type: 'button', class: 'ack', 'data-accept': m.id, title: 'Сделать текущие порты, администраторов и отпечатки файлов эталоном' }, 'Принять как норму');
+    items.push(h('li', { class: 'crit host-sec' }, h('span', {}, clip(m.name, 30)), h('b', {}, [np.length ? `порты ${np.slice(0, 6).join(', ')}` : '', na.length ? `админы ${na.slice(0, 3).map(a => clip(a, 24)).join(', ')}` : '', fc ? `файлы ${fc}` : ''].filter(Boolean).join(' · ')), accept));
   }
-  if (!hosts.some(m => (m.result.metrics.security.new_ports ?? []).length || (m.result.metrics.security.new_admins ?? []).length)) items.push(row('Новые порты и администраторы', 'нет', 'ok'));
+  if (!hosts.some(m => (m.result.metrics.security.new_ports ?? []).length || (m.result.metrics.security.new_admins ?? []).length || fimChanges(m))) items.push(row('Новые порты, админы, изменения файлов', 'нет', 'ok'));
+  const upd = hosts.filter(m => Number(m.result.metrics.security_updates) > 0);
+  if (upd.length) items.push(row('Security-обновления ждут', upd.slice(0, 4).map(m => `${clip(m.name, 16)}: ${Number(m.result.metrics.security_updates)}`).join(', '), 'warn'));
   const off = (k, bad) => hosts.filter(m => m.result.metrics.security[k] === bad).map(m => clip(m.name, 20));
   const fwOff = off('firewall', 'inactive'), defOff = off('defender', 'off');
   items.push(row('Файрвол', fwOff.length ? `выкл: ${fwOff.join(', ')}` : 'включён везде', fwOff.length ? 'crit' : 'ok'));
@@ -286,7 +333,7 @@ function showLogin() { const d = $('#login'); if (!d.open) { $('#login-error').t
 $('#login-form').addEventListener('submit', async e => {
   e.preventDefault();
   const key = $('#login-key').value;
-  try { await api('/api/login', { method: 'POST', body: JSON.stringify({ key }) }); $('#login-key').value = ''; $('#login').close(); await load(); }
+  try { await api('/api/login', { method: 'POST', body: JSON.stringify({ key }) }); $('#login-key').value = ''; $('#login').close(); await loadRole(); await load(); }
   catch (err) { $('#login-error').textContent = err.message; }
 });
 $('#login-demo').addEventListener('click', () => { $('#login').close(); useDemo('Демо-данные. Войдите, чтобы увидеть свои серверы.'); });
@@ -328,7 +375,21 @@ function syncKind() {
 }
 $('#add-form').addEventListener('change', e => { if (e.target.name === 'kind') syncKind(); });
 let editingId = null;
-function openAdd() { if (demo) return toast('Это демо: войдите, чтобы добавлять хосты.'); editingId = null; $('#add-form').reset(); $$('#add-form [name=kind]').forEach(r => { r.disabled = false; }); $('#add-title').textContent = 'Новый хост'; $('#add-submit').textContent = 'Добавить'; $('#add-error').textContent = ''; syncKind(); $('#add').showModal(); }
+function forecastText(f) {
+  const n = v => Number.isFinite(Number(v)) ? Number(v) : null;
+  if (f.trend === 'stable') return `${n(f.used) ?? '—'}% · стабильно`;
+  if (f.trend !== 'growing' || n(f.eta_full_hours) === null) return `${n(f.used) ?? '—'}% · мало данных для прогноза`;
+  const hrs = n(f.eta_full_hours), eta = hrs < 1 ? 'меньше часа' : hrs < 48 ? `~${Math.round(hrs)} ч` : `~${Math.round(hrs / 24)} дн`;
+  return `${n(f.used)}% · +${n(f.slope_per_hour)}%/ч · заполнится через ${eta}${n(f.r2) < 0.6 ? ' (тренд неустойчивый)' : ''}`;
+}
+// Список «Зависит от»: только существующие серверы, кроме самого себя. Значения — id из snapshot (проверены isId).
+function fillDepends(selfId = null, current = null) {
+  const sel = $('#add-form').elements.depends_on; if (!sel) return;
+  const opts = (state.monitors ?? []).filter(x => x.id !== selfId && isId(x.id)).map(x => h('option', { value: x.id }, clip(x.name, 60)));
+  sel.replaceChildren(h('option', { value: '' }, '— нет —'), ...opts);
+  sel.value = current && opts.some(o => o.value === current) ? current : '';
+}
+function openAdd() { if (demo) return toast('Это демо: войдите, чтобы добавлять хосты.'); editingId = null; $('#add-form').reset(); fillDepends(); $$('#add-form [name=kind]').forEach(r => { r.disabled = false; }); $('#add-title').textContent = 'Новый хост'; $('#add-submit').textContent = 'Добавить'; $('#add-error').textContent = ''; syncKind(); $('#add').showModal(); }
 $('#add-host').addEventListener('click', openAdd);
 // Редактирование: тип проверки менять нельзя (у push-агента сломался бы ключ), секреты не подставляем.
 const EDIT_FIELDS = ['name', 'environment', 'target', 'port', 'interval_seconds', 'failure_threshold', 'cpu_warn', 'ram_warn', 'disk_warn', 'timeout_ms', 'latency_warn_ms', 'expected_status', 'recovery_threshold', 'repeat_minutes'];
@@ -336,6 +397,7 @@ function openEdit(m) {
   if (demo) return toast('Это демо: редактирование недоступно.');
   const f = $('#add-form'); f.reset(); editingId = m.id;
   $$('#add-form [name=kind]').forEach(r => { r.checked = r.value === m.kind; r.disabled = true; });
+  fillDepends(m.id, m.depends_on);
   for (const k of EDIT_FIELDS) if (f.elements[k] && m[k] !== null && m[k] !== undefined) f.elements[k].value = String(m[k]);
   $('#add-title').textContent = `Редактировать · ${clip(m.name, 40)}`; $('#add-submit').textContent = 'Сохранить'; $('#add-error').textContent = '';
   syncKind(); if (m.kind === 'agent') f.elements.agent_token.placeholder = 'оставьте пустым, чтобы не менять';
@@ -346,7 +408,7 @@ $('#add-form').addEventListener('submit', async e => {
   const f = new FormData(e.target), kind = f.get('kind');
   const num = k => Number(f.get(k));
   const payload = { name: f.get('name'), environment: f.get('environment'), target: f.get('target'), interval_seconds: num('interval_seconds'), failure_threshold: num('failure_threshold'),
-    cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes') };
+    cpu_warn: num('cpu_warn'), ram_warn: num('ram_warn'), disk_warn: num('disk_warn'), timeout_ms: num('timeout_ms'), latency_warn_ms: num('latency_warn_ms'), expected_status: num('expected_status'), recovery_threshold: num('recovery_threshold'), repeat_minutes: num('repeat_minutes'), depends_on: f.get('depends_on') || null };
   if (!editingId) payload.kind = kind;
   if (kind === 'tcp' || kind === 'game') payload.port = num('port');
   if (kind === 'agent' && f.get('agent_token')) payload.agent_token = f.get('agent_token');
@@ -408,6 +470,39 @@ $('#gate-form').addEventListener('submit', async e => {
 });
 // Токен не остаётся в DOM после закрытия окна
 $('#gate').addEventListener('close', () => { $('#gate-token').value = ''; $('#gate-new').hidden = true; });
+
+// ── Доступ: роли, токены, сессии (только admin) ─────
+const fmtDate = ts => ts ? new Date(ts).toLocaleDateString('ru-RU') : 'бессрочно';
+async function accessList() {
+  const [tokens, sessions] = await Promise.all([api('/api/access/tokens'), api('/api/access/sessions')]);
+  $('#access-tokens').replaceChildren(...(tokens.length ? tokens.slice(0, 50).map(t => {
+    const b = h('button', { type: 'button', class: 'btn danger-outline' }, 'Отозвать');
+    b.addEventListener('click', () => ask(`Отозвать токен «${clip(t.name, 40)}»? Все его сессии закроются сразу.`, () => act(async () => { if (isId(t.id)) await api(`/api/access/tokens/${t.id}`, { method: 'DELETE' }); await accessList(); }, 'Токен отозван')));
+    return h('li', { class: t.expired ? 'muted' : '' }, h('span', {}, `${clip(t.role, 10)} · ${clip(t.name, 40)}`), h('time', {}, t.expired ? 'истёк' : `до ${fmtDate(t.expires_at)} · ${t.last_used ? `был ${ago(Date.now() - t.last_used)} назад` : 'не использовался'}`), b);
+  }) : [h('li', { class: 'muted' }, 'Токенов пока нет: вход только по ACCESS_KEY.')]));
+  $('#access-sessions').replaceChildren(...sessions.slice(0, 100).map(x => {
+    const b = x.current ? h('span', { class: 'muted' }, 'этот браузер') : h('button', { type: 'button', class: 'btn danger-outline' }, 'Закрыть');
+    if (!x.current) b.addEventListener('click', () => act(async () => { if (isId(x.sid)) await api(`/api/access/sessions/${x.sid}`, { method: 'DELETE' }); await accessList(); }, 'Сессия закрыта'));
+    return h('li', {}, h('span', {}, `${clip(x.role, 10)} · ${clip(x.label, 40)}`), h('time', {}, `${clip(x.ip, 45)} · активна ${ago(Date.now() - x.last_seen)} назад`), b);
+  }));
+}
+$('#open-access').addEventListener('click', async () => {
+  if (demo) return toast('Это демо: войдите, чтобы управлять доступом.');
+  $('#access-new').hidden = true; $('#access-token').value = '';
+  try { await accessList(); $('#access').showModal(); } catch (e) { if (e instanceof AuthError) return showLogin(); toast(e.message, true); }
+});
+$('#access-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    const r = await api('/api/access/tokens', { method: 'POST', body: JSON.stringify({ name: $('#access-name').value, role: $('#access-role').value, days: Number($('#access-days').value) }) });
+    if (!/^sw_[a-f\d]{64}$/.test(String(r.token))) return toast('Сервер вернул токен в неожиданном формате.', true);
+    $('#access-token').value = r.token; $('#access-new').hidden = false; $('#access-name').value = ''; $('#access-token').select();
+    await accessList();
+  } catch (err) { toast(err.message, true); }
+});
+$('#access-revoke-others').addEventListener('click', () => ask('Закрыть все остальные сессии? Все, кроме вас, должны будут войти заново.', () => act(async () => { const r = await api('/api/access/sessions/revoke-others', { method: 'POST' }); toast(`Закрыто сессий: ${Number(r.revoked) || 0}`); await accessList(); })));
+// Токен не остаётся в DOM после закрытия окна
+$('#access').addEventListener('close', () => { $('#access-token').value = ''; $('#access-new').hidden = true; });
 
 // Ключ не должен висеть в DOM после закрытия окна любым способом (Esc тоже).
 $('#key').addEventListener('close', () => { $('#key-value').value = ''; });
@@ -491,6 +586,7 @@ async function openDetail(id, range = detailRange) {
   catch (e) { if (e instanceof AuthError) return showLogin(); return toast(e.message, true); }
   if (seq !== detailSeq) return;
   const mm = detail.monitor ?? m, mt = mm.result?.metrics ?? {};
+  renderHids(detail, mm);
   $('#detail-kind').textContent = `${{ push: 'PUSH-АГЕНТ', agent: 'PULL-АГЕНТ', http: 'HTTP', tcp: 'TCP', game: 'ИГРОВОЙ · A2S' }[mm.kind] ?? 'ПРОВЕРКА'} · ${String(mm.environment ?? '').toUpperCase()}`;
   $('#detail-title').textContent = clip(mm.name, 80);
   $('#detail-sub').textContent = `${LABEL[mm.status] ?? mm.status} · ${clip(mm.result?.detail ?? '', 120)}`;
@@ -501,6 +597,10 @@ async function openDetail(id, range = detailRange) {
     btn('Редактировать · e', () => openEdit(mm)),
     btn(mm.enabled === false ? 'Запустить · p' : 'Пауза · p', () => togglePause(mm)),
     btn(`Техработы · m${mm.maintenance?.mode && mm.maintenance.mode !== 'off' ? ' ●' : ''}`, () => openMaint(mm)),
+    // Пауза только оповещений (как кнопка в Telegram): проверки и инциденты продолжаются
+    isId(mm.id) ? (mm.muted_until > Date.now()
+      ? btn(`🔕 до ${new Date(mm.muted_until).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })} · снять`, () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 0 }) }); }, 'Оповещения снова включены'))
+      : btn('Тишина 1 ч', () => act(async () => { await api(`/api/monitors/${mm.id}/mute`, { method: 'POST', body: JSON.stringify({ minutes: 60 }) }); }, 'Оповещения на паузе 1 ч. Проверки продолжаются.'))) : null,
     mm.kind === 'push' ? btn('Сменить ключ', () => ask(`Выпустить новый ключ для «${clip(mm.name, 60)}»? Старый перестанет работать сразу.`, () => act(async () => { const r = await api(`/api/monitors/${mm.id}/push-key`, { method: 'POST' }); showKey(mm.id, r.push_key); }))) : null,
     // Gate: ссылка несёт только id хоста; адрес и креды Gate берёт из своего каталога и спрашивает подтверждение
     mm.kind === 'push' && isId(mm.id) ? btn('SSH в Gate', () => openGate('ssh', mm.id)) : null,
@@ -516,11 +616,14 @@ async function openDetail(id, range = detailRange) {
     ['Загрузка', Number.isInteger(mt.uptime_seconds) ? ago(mt.uptime_seconds * 1000) : null], ['Последний пакет', mm.kind === 'push' ? (mm.last_push ? `${ago(Date.now() - mm.last_push)} назад` : 'ещё нет') : null],
     ['Интервал', `${Number(mm.interval_seconds) || '—'} с · тревога после ${Number(mm.failure_threshold) || '—'} ошибок`], ['Пороги', `CPU ${mm.cpu_warn}% · RAM ${mm.ram_warn}% · диск ${mm.disk_warn}%`],
     ['Техработы', maintText(mm.maintenance)],
+    // Прогноз заполнения: числа с сервера, в DOM — только textContent
+    ...(Array.isArray(mm.forecast) ? mm.forecast.slice(0, 8).map(f => [`Прогноз ${clip(f.mount, 30)}`, forecastText(f)]) : []),
     ...(mt.game ? [['Сервер', clip(mt.game.name, 80)], ['Игра', clip(mt.game.game, 64)], ['Карта', clip(mt.game.map, 64)], ['Игроки', `${mt.game.players}/${mt.game.max_players}${mt.game.bots ? ` (ботов ${mt.game.bots})` : ''}`], ['Пароль / VAC', `${mt.game.password ? 'да' : 'нет'} / ${mt.game.vac ? 'да' : 'нет'}`], ['Адрес', `${clip(mm.target, 60)}:${Number(mm.port)}`]] : []),
     ...(Array.isArray(mt.disks) ? mt.disks.slice(0, 32).map(d => [`Том ${clip(d.mount, 40)}`, `${pct(d.used) ?? '—'}%${typeof d.total_gb === 'number' ? ` из ${Math.round(d.total_gb)} ГБ` : ''}`]) : []),
     ...(Array.isArray(mt.services) ? mt.services.slice(0, 64).map(sv => [`Служба ${clip(sv.name, 40)}`, clip(sv.status ?? sv.state, 20)]) : [])
   ].filter(([, v]) => v !== null && v !== undefined && v !== '');
-  $('#detail-meta').replaceChildren(...meta.map(([k, v]) => h('li', { class: /^Служба/.test(k) ? (RUNNING.has(String(v).toLowerCase()) ? 'ok' : 'crit') : '' }, h('span', {}, k), h('b', {}, String(v)))));
+  const soon = new Set((mm.forecast ?? []).filter(f => f.trend === 'growing' && f.eta_full_hours <= 48).map(f => `Прогноз ${clip(f.mount, 30)}`));
+  $('#detail-meta').replaceChildren(...meta.map(([k, v]) => h('li', { class: /^Служба/.test(k) ? (RUNNING.has(String(v).toLowerCase()) ? 'ok' : 'crit') : soon.has(k) ? 'crit' : '' }, h('span', {}, k), h('b', {}, String(v)))));
   const checks = Array.isArray(detail.checks) ? detail.checks.slice(0, 15) : [];
   $('#detail-checks').replaceChildren(...(checks.length ? checks.map(c => h('li', { class: c.status === 'down' ? 'crit' : c.status === 'degraded' ? 'warn' : 'ok' },
     h('time', {}, new Date(c.ts).toLocaleTimeString('ru-RU')), h('span', {}, clip(c.detail, 80)), h('b', {}, c.latency != null && mm.kind !== 'push' ? `${Math.round(c.latency)} мс` : ''))) : [h('li', { class: 'muted' }, 'Проверок ещё не было.')]));

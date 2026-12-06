@@ -22,7 +22,9 @@
       <button class="ghost" id="tv" type="button" aria-pressed="false" title="TV-режим для второго монитора (клавиша t)">TV</button>
       <button class="ghost" id="sound" type="button" aria-pressed="false" title="Звук и мигание вкладки при новом сбое">Звук: выкл</button>
       <button class="cmd" id="open-palette" type="button" aria-keyshortcuts="Control+K /"><span>Поиск хостов</span><kbd>/</kbd></button>
-      <button class="ghost" id="open-gate" type="button" title="Токены для десктоп-клиента Gate (SSH и рабочий стол)">Gate</button>
+      <button class="ghost" id="open-gate" type="button" title="Токены для десктоп-клиента Gate (SSH и рабочий стол)" data-role="admin">Gate</button>
+      <button class="ghost" id="open-access" type="button" title="Роли, токены доступа и активные сессии" data-role="admin">Доступ</button>
+      <span class="role-badge" id="role-badge" hidden></span>
       <a class="ghost" href="/classic" title="Классический интерфейс">Классика</a>
       <button class="ghost" id="logout" type="button" hidden>Выйти</button>
     </div>
@@ -35,8 +37,8 @@
       <div class="section-head">
         <h1 id="units-title">Хосты</h1>
         <div class="toolbar">
-          <button class="btn" id="check-all" type="button">Проверить все</button>
-          <button class="btn primary" id="add-host" type="button">+ Хост</button>
+          <button class="btn" id="check-all" type="button" data-role="operator">Проверить все</button>
+          <button class="btn primary" id="add-host" type="button" data-role="admin">+ Хост</button>
         </div>
         <div class="filters" role="group" aria-label="Фильтр">
           <button type="button" data-filter="all" aria-pressed="true">Все</button>
@@ -86,7 +88,7 @@
   <dialog id="login" aria-labelledby="login-title">
     <form id="login-form" class="form" novalidate>
       <h2 id="login-title">Вход в StackWatch</h2>
-      <label>Ключ доступа<input id="login-key" type="password" autocomplete="current-password" required maxlength="512"></label>
+      <label>Ключ доступа или токен sw_…<input id="login-key" type="password" autocomplete="current-password" required maxlength="512"></label>
       <p class="form-error" id="login-error" role="alert"></p>
       <div class="form-actions"><button type="button" class="btn" id="login-demo">Показать демо</button><button class="btn primary" type="submit">Войти</button></div>
     </form>
@@ -121,6 +123,7 @@
           <label id="f-status">HTTP-код<input name="expected_status" type="number" min="100" max="599" value="200"></label>
           <label>Успехов до восстановления<input name="recovery_threshold" type="number" min="1" max="10" value="2"></label>
           <label>Напоминание, мин (0 — нет)<input name="repeat_minutes" type="number" min="0" max="1440" value="30"></label>
+          <label class="wide">Зависит от (сбои придут одной сводкой)<select name="depends_on"><option value="">— нет —</option></select></label>
         </div>
       </details>
       <p class="form-error" id="add-error" role="alert"></p>
@@ -157,6 +160,29 @@
     </form>
   </dialog>
 
+  <!-- Роли и сессии: токен показывается один раз, в базе — только SHA-256 -->
+  <dialog id="access" aria-labelledby="access-title">
+    <form class="form" id="access-form">
+      <div class="dialog-head"><h2 id="access-title">Доступ · роли и сессии</h2><button type="button" class="x" data-close="access" aria-label="Закрыть">×</button></div>
+      <p class="hint">viewer — только смотрит. operator — проверяет, принимает инциденты, ставит паузу и техработы. admin — всё остальное. ACCESS_KEY всегда даёт admin: храните его как аварийный ключ.</p>
+      <h3>Токены</h3>
+      <ul class="checks" id="access-tokens"></ul>
+      <div class="access-new-row">
+        <label>Кому<input id="access-name" maxlength="64" placeholder="Дежурный Пётр" autocomplete="off"></label>
+        <label>Роль<select id="access-role"><option value="viewer">viewer</option><option value="operator" selected>operator</option><option value="admin">admin</option></select></label>
+        <label>Срок, дней<input id="access-days" type="number" min="0" max="365" value="90"></label>
+        <button class="btn primary" type="submit">Выпустить</button>
+      </div>
+      <div id="access-new" hidden>
+        <p class="warn-note">Токен показывается один раз. Передайте его человеку защищённым каналом: им входят в панель вместо ACCESS_KEY или шлют в заголовке Authorization: Bearer.</p>
+        <label>Токен<span class="copy-row"><input id="access-token" readonly><button type="button" class="btn" data-copy="access-token">Копировать</button></span></label>
+      </div>
+      <h3>Активные сессии</h3>
+      <ul class="checks" id="access-sessions"></ul>
+      <div class="form-actions"><button type="button" class="btn danger-outline" id="access-revoke-others">Выйти везде, кроме этого браузера</button><button type="button" class="btn primary" data-close="access">Готово</button></div>
+    </form>
+  </dialog>
+
   <dialog id="confirm" aria-labelledby="confirm-title">
     <div class="form">
       <h2 id="confirm-title">Подтвердите</h2>
@@ -173,6 +199,7 @@
       <div class="ranges" role="group" aria-label="Период"><button type="button" data-range="1h" aria-pressed="true">1 ч</button><button type="button" data-range="24h" aria-pressed="false">24 ч</button><button type="button" data-range="7d" aria-pressed="false">7 дн.</button></div>
       <div class="charts" id="detail-charts"></div>
       <div class="detail-cols"><section><h3>Хост</h3><ul class="kv" id="detail-meta"></ul></section><section><h3>Последние проверки</h3><ol class="checks" id="detail-checks"></ol></section></div>
+      <section class="detail-hids" id="detail-hids" hidden><h3>Целостность и CVE</h3><ul class="kv" id="detail-hids-list"></ul></section>
     </div>
   </dialog>
 
