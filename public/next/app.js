@@ -47,7 +47,10 @@ function osOf(m) {
   return /win/i.test(m.name) ? 'windows' : ['agent', 'push'].includes(m.kind) ? 'linux' : 'net';
 }
 
-let state = null, demo = false, filter = 'all', selected = null;
+let state = null, demo = false, filter = 'all', selected = null, role = 'admin';
+const RANK = { viewer: 1, operator: 2, admin: 3 };
+// Интерфейс прячет то, что роль всё равно не сможет сделать. Защита — на сервере (403), это только UX.
+const allowed = need => (RANK[role] ?? 0) >= (RANK[need] ?? 3);
 
 // ── Сеть ─────────────────────────────────────────────
 class AuthError extends Error {}
@@ -64,6 +67,7 @@ async function load() {
     const data = await api('/api/snapshot');
     if (!Array.isArray(data.monitors)) throw Error('Неожиданный ответ');
     $('#logout').hidden = !data.settings?.auth_enabled;
+    if (!state || demo) await loadRole();
     alarmOnNew(data.incidents ?? []);
     state = data; demo = false;
     banner(data.monitors.length ? null : 'Хостов пока нет. Нажмите «+ Хост» — для Windows и Linux лучше push-агент.');
@@ -73,6 +77,11 @@ async function load() {
     if (!state) useDemo('Хаб недоступен — показаны демо-данные.');
     $('#engine').textContent = `Нет связи с хабом · ${clip(e.message, 40)}`;
   }
+}
+async function loadRole() {
+  try { const me = await api('/api/me'); role = ['viewer', 'operator', 'admin'].includes(me.role) ? me.role : 'viewer'; } catch { role = 'viewer'; }
+  $$('[data-role]').forEach(el => { el.hidden = !allowed(el.dataset.role); });
+  const b = $('#role-badge'); b.hidden = role === 'admin'; b.textContent = role;
 }
 function useDemo(text) { state = demoData(); demo = true; banner(text); render(); }
 function banner(text) { const b = $('#mode-banner'); b.hidden = !text; b.textContent = text ?? ''; }
@@ -291,7 +300,7 @@ function showLogin() { const d = $('#login'); if (!d.open) { $('#login-error').t
 $('#login-form').addEventListener('submit', async e => {
   e.preventDefault();
   const key = $('#login-key').value;
-  try { await api('/api/login', { method: 'POST', body: JSON.stringify({ key }) }); $('#login-key').value = ''; $('#login').close(); await load(); }
+  try { await api('/api/login', { method: 'POST', body: JSON.stringify({ key }) }); $('#login-key').value = ''; $('#login').close(); await loadRole(); await load(); }
   catch (err) { $('#login-error').textContent = err.message; }
 });
 $('#login-demo').addEventListener('click', () => { $('#login').close(); useDemo('Демо-данные. Войдите, чтобы увидеть свои серверы.'); });
@@ -428,6 +437,39 @@ $('#gate-form').addEventListener('submit', async e => {
 });
 // Токен не остаётся в DOM после закрытия окна
 $('#gate').addEventListener('close', () => { $('#gate-token').value = ''; $('#gate-new').hidden = true; });
+
+// ── Доступ: роли, токены, сессии (только admin) ─────
+const fmtDate = ts => ts ? new Date(ts).toLocaleDateString('ru-RU') : 'бессрочно';
+async function accessList() {
+  const [tokens, sessions] = await Promise.all([api('/api/access/tokens'), api('/api/access/sessions')]);
+  $('#access-tokens').replaceChildren(...(tokens.length ? tokens.slice(0, 50).map(t => {
+    const b = h('button', { type: 'button', class: 'btn danger-outline' }, 'Отозвать');
+    b.addEventListener('click', () => ask(`Отозвать токен «${clip(t.name, 40)}»? Все его сессии закроются сразу.`, () => act(async () => { if (isId(t.id)) await api(`/api/access/tokens/${t.id}`, { method: 'DELETE' }); await accessList(); }, 'Токен отозван')));
+    return h('li', { class: t.expired ? 'muted' : '' }, h('span', {}, `${clip(t.role, 10)} · ${clip(t.name, 40)}`), h('time', {}, t.expired ? 'истёк' : `до ${fmtDate(t.expires_at)} · ${t.last_used ? `был ${ago(Date.now() - t.last_used)} назад` : 'не использовался'}`), b);
+  }) : [h('li', { class: 'muted' }, 'Токенов пока нет: вход только по ACCESS_KEY.')]));
+  $('#access-sessions').replaceChildren(...sessions.slice(0, 100).map(x => {
+    const b = x.current ? h('span', { class: 'muted' }, 'этот браузер') : h('button', { type: 'button', class: 'btn danger-outline' }, 'Закрыть');
+    if (!x.current) b.addEventListener('click', () => act(async () => { if (isId(x.sid)) await api(`/api/access/sessions/${x.sid}`, { method: 'DELETE' }); await accessList(); }, 'Сессия закрыта'));
+    return h('li', {}, h('span', {}, `${clip(x.role, 10)} · ${clip(x.label, 40)}`), h('time', {}, `${clip(x.ip, 45)} · активна ${ago(Date.now() - x.last_seen)} назад`), b);
+  }));
+}
+$('#open-access').addEventListener('click', async () => {
+  if (demo) return toast('Это демо: войдите, чтобы управлять доступом.');
+  $('#access-new').hidden = true; $('#access-token').value = '';
+  try { await accessList(); $('#access').showModal(); } catch (e) { if (e instanceof AuthError) return showLogin(); toast(e.message, true); }
+});
+$('#access-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  try {
+    const r = await api('/api/access/tokens', { method: 'POST', body: JSON.stringify({ name: $('#access-name').value, role: $('#access-role').value, days: Number($('#access-days').value) }) });
+    if (!/^sw_[a-f\d]{64}$/.test(String(r.token))) return toast('Сервер вернул токен в неожиданном формате.', true);
+    $('#access-token').value = r.token; $('#access-new').hidden = false; $('#access-name').value = ''; $('#access-token').select();
+    await accessList();
+  } catch (err) { toast(err.message, true); }
+});
+$('#access-revoke-others').addEventListener('click', () => ask('Закрыть все остальные сессии? Все, кроме вас, должны будут войти заново.', () => act(async () => { const r = await api('/api/access/sessions/revoke-others', { method: 'POST' }); toast(`Закрыто сессий: ${Number(r.revoked) || 0}`); await accessList(); })));
+// Токен не остаётся в DOM после закрытия окна
+$('#access').addEventListener('close', () => { $('#access-token').value = ''; $('#access-new').hidden = true; });
 
 // Ключ не должен висеть в DOM после закрытия окна любым способом (Esc тоже).
 $('#key').addEventListener('close', () => { $('#key-value').value = ''; });
