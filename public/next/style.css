@@ -246,6 +246,12 @@ dialog#maint, dialog#help { width: min(560px, 94vw); padding: 0; background: var
 .chart-svg .avg { stroke: var(--ok); stroke-width: 2; }
 .chart-svg .dot { fill: var(--ok); } .chart-svg .dot.warn { fill: var(--warn); } .chart-svg .dot.crit { fill: var(--crit); } .chart-svg .dot.none { fill: var(--info); }
 .chart-svg .avg.warn { stroke: var(--warn); } .chart-svg .avg.crit { stroke: var(--crit); } .chart-svg .avg.none { stroke: var(--info); }
+/* Игровой SDK: онлайн, регионы, крэши */
+.detail-game { margin-top: 16px; } .detail-game h3 { margin: 0 0 8px; font: 600 11px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
+.regions { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 4px; }
+.regions li { display: grid; grid-template-columns: 110px 1fr 90px; gap: 8px; align-items: center; font: 500 12px var(--mono); }
+.regions i { display: block; height: 8px; border-radius: 4px; background: var(--ok); width: var(--v, 0%); }
+.sdk-keys input { width: 100%; font: 500 12px var(--mono); }
 .detail-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .detail-cols h3 { margin: 0 0 8px; font: 600 11px var(--mono); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
 #detail-meta { max-height: 260px; overflow: auto; }

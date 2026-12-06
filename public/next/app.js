@@ -486,7 +486,37 @@ async function openDetail(id, range = detailRange) {
   const checks = Array.isArray(detail.checks) ? detail.checks.slice(0, 15) : [];
   $('#detail-checks').replaceChildren(...(checks.length ? checks.map(c => h('li', { class: c.status === 'down' ? 'crit' : c.status === 'degraded' ? 'warn' : 'ok' },
     h('time', {}, new Date(c.ts).toLocaleTimeString('ru-RU')), h('span', {}, clip(c.detail, 80)), h('b', {}, c.latency != null && mm.kind !== 'push' ? `${Math.round(c.latency)} мс` : ''))) : [h('li', { class: 'muted' }, 'Проверок ещё не было.')]));
+  gamePanel(mm, seq);
   if (!$('#detail').open) $('#detail').showModal();
+}
+// Игровой SDK: онлайн, матчмейкинг, «карта» игроков по регионам, топ крэшей, ключи
+async function gamePanel(mm, seq) {
+  const box = $('#detail-game'), body = $('#detail-game-body');
+  box.hidden = mm.kind !== 'game' || demo;
+  if (box.hidden) return body.replaceChildren();
+  let t, keys;
+  try { [t, keys] = await Promise.all([api(`/api/game/${encodeURIComponent(mm.id)}/telemetry`), api(`/api/game/${encodeURIComponent(mm.id)}/keys`)]); }
+  catch (e) { return body.replaceChildren(h('p', { class: 'muted' }, e instanceof AuthError ? 'Нужен вход.' : clip(e.message, 120))); }
+  if (seq !== detailSeq) return;
+  const parts = [];
+  const l = t.latest;
+  if (l) {
+    const mmText = l.matchmaking ? `очередь ${Number(l.matchmaking.queue) || 0} · ожидание p50 ${Math.round((Number(l.matchmaking.wait_ms_p50) || 0) / 1000)} с / p95 ${Math.round((Number(l.matchmaking.wait_ms_p95) || 0) / 1000)} с` : 'нет данных';
+    parts.push(h('ul', { class: 'kv' }, h('li', {}, h('span', {}, 'Онлайн (CCU)'), h('b', {}, String(Number(l.ccu) || 0))), h('li', {}, h('span', {}, 'Матчмейкинг'), h('b', {}, mmText)), h('li', {}, h('span', {}, 'Обновлено'), h('b', {}, `${ago(Date.now() - l.ts)} назад`))));
+    const regions = (Array.isArray(l.regions) ? l.regions : []).slice().sort((a, b) => b.players - a.players).slice(0, 16);
+    const max = Math.max(1, ...regions.map(r => Number(r.players) || 0));
+    parts.push(h('ol', { class: 'regions', 'aria-label': 'Игроки по регионам' }, ...regions.map(r => { const bar = h('i'); bar.style.setProperty('--v', `${Math.round(100 * (Number(r.players) || 0) / max)}%`); return h('li', {}, h('span', {}, clip(r.region, 20)), bar, h('b', {}, `${Number(r.players) || 0} · ${r.ping_ms_p50 != null ? `${Number(r.ping_ms_p50)} мс` : '—'}`)); })));
+  } else parts.push(h('p', { class: 'muted' }, 'SDK сервера игры ещё не присылал данные. Инструкция: docs/game-sdk.md'));
+  const crashes = Array.isArray(t.crashes) ? t.crashes.slice(0, 8) : [];
+  if (crashes.length) parts.push(h('ol', { class: 'checks', 'aria-label': 'Крэши клиента' }, ...crashes.map(c => h('li', { class: 'crit' }, h('time', {}, new Date(c.last_seen).toLocaleTimeString('ru-RU')), h('span', {}, `${clip(c.sample?.type, 40)} · ${clip(c.sample?.platform, 10)} ${clip(c.sample?.version, 16)}`), h('b', {}, `×${Number(c.count) || 0}`)))));
+  const issue = h('button', { type: 'button', class: 'btn' }, keys.configured ? 'Перевыпустить ключи SDK' : 'Выпустить ключи SDK');
+  issue.addEventListener('click', () => ask(keys.configured ? 'Перевыпустить ключи SDK? Старые перестанут работать сразу.' : 'Выпустить ключи SDK для этого сервера?', () => act(async () => {
+    const k = await api(`/api/game/${encodeURIComponent(mm.id)}/keys`, { method: 'POST' });
+    const field = (label, value) => h('label', {}, label, h('input', { readonly: '', value: String(value) }));
+    body.append(h('div', { class: 'sdk-keys' }, h('p', { class: 'hint' }, 'Серверный ключ показывается один раз: только в конфиг выделенного сервера, никогда в клиентский билд.'), field('Серверный ключ (секрет)', k.server_key), field('Клиентский ключ (публичный, только крэши)', k.client_key), field('ID', mm.id)));
+  })));
+  parts.push(h('div', { class: 'detail-actions' }, issue, keys.configured ? h('small', { class: 'muted' }, `Клиентский ключ: ${clip(keys.client_key, 40)}`) : null));
+  body.replaceChildren(...parts.filter(Boolean));
 }
 $('#detail').addEventListener('click', e => { const b = e.target.closest('button[data-range]'); if (b && detailId) openDetail(detailId, b.dataset.range); });
 $('#detail').addEventListener('close', () => { detailId = null; const u = $$('.unit').find(x => x.dataset.id === selected); u?.focus({ preventScroll: true }); });
