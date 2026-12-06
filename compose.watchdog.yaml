@@ -4,12 +4,20 @@ services:
     build: .
     restart: unless-stopped
     read_only: true
+    # /tmp без исполнения и suid: скачанный в /tmp бинарник не запустится
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # Защита от fork-бомбы и раздувания логов Docker до заполнения диска
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     command: ["node", "watchdog.mjs"]
     env_file: .env.watchdog
     environment:
